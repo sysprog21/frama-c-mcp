@@ -241,6 +241,29 @@ pub fn trim_receipt_goals(receipt: &mut serde_json::Value) {
     object.insert("goals_trimmed".to_string(), trimmed);
 }
 
+/// Replace the per-function contracts of a receipt's subject with their names
+/// and count, for a response past the size a client reads. As with the goal
+/// list, the session keeps the full body under the receipt's sha256.
+pub fn trim_receipt_contracts(receipt: &mut serde_json::Value) {
+    let Some(subject) = receipt.get_mut("subject").and_then(|s| s.as_object_mut()) else {
+        return;
+    };
+    if !subject.get("contracts").is_some_and(|c| c.is_object()) {
+        return;
+    }
+    let Some(serde_json::Value::Object(contracts)) = subject.remove("contracts") else {
+        return;
+    };
+    subject.insert(
+        "contracts_trimmed".to_string(),
+        json!({
+            "count": contracts.len(),
+            "functions": contracts.keys().collect::<Vec<_>>(),
+            "full_body": RECEIPT_RECOVERY_NOTE,
+        }),
+    );
+}
+
 pub fn proof_receipt_with_hash(mut body: serde_json::Value) -> serde_json::Value {
     let digest_input = serde_json::to_vec(&body).unwrap_or_default();
     if let Some(object) = body.as_object_mut() {

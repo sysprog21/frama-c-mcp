@@ -11,6 +11,7 @@ use frama_c_mcp::mcp::server::analysis::unproved_assumption_findings;
 use frama_c_mcp::mcp::server::checkgaps::{check_incomplete_items, WantedAnalyses};
 
 use frama_c_mcp::mcp::server::*;
+use frama_c_mcp::state::{MarkerLocation, StaleMarker};
 use frama_c_mcp::mcp::server::analysis::{assumed_callee_contract_findings, unresolved_call_findings, finish_verify_program_step_response, VERIFY_PROGRAM_STEP_RESPONSE_CAP_BYTES};
 use frama_c_mcp::mcp::server::verdicts::{
     append_to_error_message, goal_status_matches, present_statuses, reject_unknown_status,
@@ -1421,6 +1422,25 @@ fn result_unconstrained_does_not_invent_a_range_from_a_symbolic_bound() {
     assert_eq!(int_literal_before("0 <=", 2), Some(0));
 }
 
+/// A bound whose literal is only the head of an expression. A builtin's
+/// "0 <= \\result < 8 * sizeof(x)" is a range of 0..32, not 0..7, and reading
+/// the "8" alone made the lint blame a contract that pins its result.
+#[test]
+fn result_unconstrained_does_not_read_the_head_of_an_arithmetic_bound() {
+    for upper in ["8 * sizeof(unsigned int)", "2 + 6", "16 / 2", "1 << 3", "8 & mask", "8 | mask", "8 ^ mask"] {
+        let context = cmp_contract(&[
+            &format!("0 \u{2264} \\result < {upper}"),
+            "\\result \u{2261} 3 \u{21D4} \\old(a)->tv_sec \u{2261} \\old(b)->tv_sec",
+        ]);
+        assert!(
+            result_unconstrained_findings("timespec_cmp", &context)
+                .iter()
+                .all(|f| f["result_range"].is_null()),
+            "{upper} is not a literal bound, so no range is read"
+        );
+    }
+}
+
 /// getContractContext concatenates every behavior's post conditions into
 /// one "ensures" array, tagged by behavior and termination kind. A bound
 /// that holds only under a behavior's assumes is not the function's range,
@@ -1864,6 +1884,72 @@ fn stale_marker_locations_detect_reused_moved_markers() {
     assert_eq!(stale["#p3"].previous.source_line, Some(14));
     assert_eq!(stale["#p3"].current.marker_kind, "missing");
     assert!(!stale.contains_key("#p4"));
+}
+
+/// The control for the guard above: a logical "&&" after the literal ends it,
+/// so a bound that is followed by a conjunct is still read as that bound.
+#[test]
+fn result_unconstrained_still_reads_a_bound_followed_by_a_conjunction() {
+    let context = cmp_contract(&[
+        "0 \u{2264} \\result < 4 \u{2227} \\result \u{2262} 9",
+        "\\result \u{2261} 3 \u{21D4} \\old(a)->tv_sec \u{2261} \\old(b)->tv_sec",
+    ]);
+    let findings = result_unconstrained_findings("timespec_cmp", &context);
+    assert!(findings.iter().any(|f| f["result_range"] == "0..3"), "{findings:?}");
+}
+
+#[test]
+fn stale_markers_of_files_absent_from_the_new_load_are_dropped() {
+    let marker = |name: &str, file: Option<&str>| StaleMarker {
+        previous: MarkerLocation {
+            marker_kind: "function".to_string(),
+            marker: name.to_string(),
+            function_marker: None,
+            function_name: None,
+            kinstr_marker: None,
+            source_file: file.map(str::to_string),
+            source_line: Some(1),
+        },
+        current: MarkerLocation {
+            marker_kind: "missing".to_string(),
+            marker: name.to_string(),
+            function_marker: None,
+            function_name: None,
+            kinstr_marker: None,
+            source_file: None,
+            source_line: None,
+        },
+    };
+    let stale = [
+        ("#F1".to_string(), marker("#F1", Some("/w/a.c"))),
+        ("#F2".to_string(), marker("#F2", Some("/w/b.c"))),
+        ("#F3".to_string(), marker("#F3", None)),
+    ]
+    .into_iter()
+    .collect();
+    // The new load still has a marker in a.c, and an included header the
+    // caller never named; b.c has none.
+    let current = [
+        ("#F9".to_string(), marker("#F9", Some("/w/a.c")).previous),
+        ("#H1".to_string(), marker("#H1", Some("/w/h.h")).previous),
+    ]
+    .into_iter()
+    .collect();
+    let kept = retain_markers_in_loaded_files(stale, &current, &[]);
+    assert_eq!(kept.keys().cloned().collect::<Vec<_>>(), ["#F1", "#F3"]);
+
+    let stale_header = [("#H2".to_string(), marker("#H2", Some("/w/h.h")))].into_iter().collect();
+    let kept = retain_markers_in_loaded_files(stale_header, &current, &[]);
+    assert_eq!(kept.len(), 1, "a header present in the new load keeps its stale markers");
+
+    // A requested file that an edit left with no markers still counts as
+    // loaded, even when it was typed relative to the resolved path.
+    let emptied = [("#F4".to_string(), marker("#F4", Some("/w/b.c")))].into_iter().collect();
+    let kept = retain_markers_in_loaded_files(emptied, &current, &["w/b.c".to_string()]);
+    assert_eq!(kept.len(), 1, "a requested file with no markers keeps its stale ones");
+    let other = [("#F5".to_string(), marker("#F5", Some("/w/ab.c")))].into_iter().collect();
+    let kept = retain_markers_in_loaded_files(other, &current, &["b.c".to_string()]);
+    assert!(kept.is_empty(), "matching is on whole path components, not suffix text");
 }
 
 #[test]

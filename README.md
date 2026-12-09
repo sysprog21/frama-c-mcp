@@ -419,7 +419,14 @@ receipt made under it names the setting in its load identity.
 `builtin_models` is optional, and false when unset: set it to `true`, on the
 profile or on `reload_project` and `check`, to force-include this server's
 contracts for `__builtin_unreachable`, `__builtin_trap`, `__builtin_clz`,
-`__builtin_ctz` and `__builtin_popcount`. Frama-C declares the first as an
+`__builtin_ctz` and `__builtin_popcount`. The clz and ctz contracts say where
+the first or last set bit is (`x >> (W - 1 - r) == 1` for clz; bit r set and
+the bits below it clear for ctz), where `W = 8 * sizeof(unsigned int)`, not only
+that the result is below W, and popcount's result equals the count of set bits
+in its W bits (`fcmcp_popcount`, defined by recursion on the bit width). These are stated
+facts, not a promise that a prover closes a goal that needs them: Alt-Ergo 2.6.3
+and Z3 4.8.12 both time out on an exact count for a constant argument.
+Frama-C declares the first as an
 ordinary returning function and the second not at all, so without them a
 proof cannot use the fact that the code after `if (x < 0)
 __builtin_unreachable();` has `x >= 0`. Every contract in the header is an
