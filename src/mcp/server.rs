@@ -642,6 +642,43 @@ pub fn stale_marker_locations(
         .collect()
 }
 
+/// Keep the stale markers whose old location is in a file the new load
+/// contains. A marker whose file is gone (the previous project's other
+/// source, or the builtin-model header, whose temp path changes per load) did
+/// not move under an edit, and counting it buries the markers of files that
+/// were loaded both times. A file counts as loaded when the new load still has
+/// a marker in it, which covers headers and the path Frama-C resolved, or when
+/// it is one of the requested files, which covers a source an edit left with no
+/// function or property at all. The requested path is matched on whole path
+/// components, because the caller may have typed it relative to where Frama-C
+/// resolved it.
+pub fn retain_markers_in_loaded_files(
+    mut stale: BTreeMap<String, StaleMarker>,
+    current: &HashMap<String, MarkerLocation>,
+    requested: &[String],
+) -> BTreeMap<String, StaleMarker> {
+    if stale.is_empty() {
+        return stale;
+    }
+    let loaded: std::collections::HashSet<&str> = current
+        .values()
+        .filter_map(|location| location.source_file.as_deref())
+        .collect();
+    stale.retain(|_, marker| match marker.previous.source_file.as_deref() {
+        Some(file) => loaded.contains(file) || requested.iter().any(|path| same_path(path, file)),
+        None => true,
+    });
+    stale
+}
+
+/// Equal, or one is the other with leading directories on it.
+fn same_path(a: &str, b: &str) -> bool {
+    let tail_of = |long: &str, short: &str| {
+        long.strip_suffix(short).is_some_and(|head| head.is_empty() || head.ends_with('/'))
+    };
+    a == b || tail_of(a, b) || tail_of(b, a)
+}
+
 fn property_source_line(property: &serde_json::Value) -> Option<u64> {
     property
         .get("source")
@@ -1427,6 +1464,8 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
         "saturated_above": crate::mcp::server::wpclass::HOST_SATURATED_LOAD_PER_CPU,
     });
 
+    let proofread_report =
+        proofread_report.map(|report| cap_proofread_report(report, PROOFREAD_PER_CATEGORY_CAP));
     match tasks {
         serde_json::Value::Object(mut object) => {
             object.insert("effective_wp_config".to_string(), config);
@@ -1752,12 +1791,18 @@ void __builtin_unreachable(void);
 /*@ terminates \\false; exits \\false; assigns \\nothing; ensures \\false; */
 void __builtin_trap(void);
 /*@ requires x != 0; assigns \\nothing;
-    ensures 0 <= \\result < 8 * sizeof(unsigned int); */
+    ensures 0 <= \\result < 8 * sizeof(unsigned int);
+    ensures (x >> (8 * sizeof(unsigned int) - 1 - \\result)) == 1; */
 int __builtin_clz(unsigned int x);
 /*@ requires x != 0; assigns \\nothing;
-    ensures 0 <= \\result < 8 * sizeof(unsigned int); */
+    ensures 0 <= \\result < 8 * sizeof(unsigned int);
+    ensures ((x >> \\result) & 1) == 1 && (x & ((1u << \\result) - 1)) == 0; */
 int __builtin_ctz(unsigned int x);
-/*@ assigns \\nothing; ensures 0 <= \\result <= 8 * sizeof(unsigned int); */
+/*@ logic integer fcmcp_popcount(integer x, integer n) =
+      n <= 0 ? 0 : x % 2 + fcmcp_popcount(x / 2, n - 1); */
+/*@ assigns \\nothing;
+    ensures 0 <= \\result <= 8 * sizeof(unsigned int);
+    ensures \\result == fcmcp_popcount(x, 8 * sizeof(unsigned int)); */
 int __builtin_popcount(unsigned int x);
 ";
 
@@ -3297,6 +3342,27 @@ pub fn drain_poll_budget(now: std::time::Instant, deadline: std::time::Instant) 
 /// the receipt's goal list. check with detail "full" restores the list.
 const RUN_WP_RECEIPT_GOAL_CAP: usize = 200;
 
+/// The memory-model probe's per-function hypotheses, reduced to a count and the
+/// first few functions, for a run past the goal cap. The probe's verdict and
+/// command stay; a caller who needs one function's list reads it from a run
+/// scoped to that function.
+pub fn trim_probe_hypotheses(probe: &mut serde_json::Value) {
+    const KEEP: usize = 5;
+    let Some(list) = probe.get_mut("hypotheses").and_then(|h| h.as_array_mut()) else {
+        return;
+    };
+    if list.len() <= KEEP {
+        return;
+    }
+    let total = list.len();
+    list.truncate(KEEP);
+    probe["hypotheses_trimmed"] = json!({
+        "total_functions": total,
+        "kept": KEEP,
+        "full_body": "run run_wp with `functions` set to one function to read its hypotheses",
+    });
+}
+
 /// The reply for a drain whose final poll got no answer before the deadline.
 /// The pending count is null because it is unknown, not zero.
 pub fn drain_deadline_reply(budget: Duration) -> serde_json::Value {
@@ -3445,6 +3511,13 @@ impl FramaCMcpServer {
         // shrinks; small runs keep the list.
         if wp_goals.len() > RUN_WP_RECEIPT_GOAL_CAP {
             trim_receipt_goals(&mut response["proof_receipt"]);
+            // At 2148 goals the contracts (34KB) and the probe's per-function
+            // hypotheses (19KB) were what kept a trimmed response past a
+            // client's budget.
+            trim_receipt_contracts(&mut response["proof_receipt"]);
+            if let Some(probe) = response.get_mut("memory_model_probe") {
+                trim_probe_hypotheses(probe);
+            }
         }
         Ok(())
     }
@@ -5053,7 +5126,7 @@ pub mod propose;
 pub mod receipt;
 use receipt::{
     eva_config_absent, incomplete_digest, proof_receipt_goals, receipt_goal_is_progress,
-    trim_receipt_goals, ProofReceiptRequest,
+    trim_receipt_contracts, trim_receipt_goals, ProofReceiptRequest,
 };
 
 #[path = "eacsl.rs"]

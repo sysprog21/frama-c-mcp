@@ -725,7 +725,9 @@ impl FramaCMcpServer {
         }
         let current_markers = marker_location_snapshot(&client).await.ok();
         let stale_markers = match (previous_markers.as_ref(), current_markers.as_ref()) {
-            (Some(previous), Some(current)) => stale_marker_locations(previous, current),
+            (Some(previous), Some(current)) => {
+                retain_markers_in_loaded_files(stale_marker_locations(previous, current), current, &files)
+            }
             _ => BTreeMap::new(),
         };
         let stale_marker_count = stale_markers.len();

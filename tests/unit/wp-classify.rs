@@ -3922,6 +3922,28 @@ fn contract_mutants_are_built_spliced_and_judged() {
     assert!(contract_mutant_gaps(&json!({"ran": true, "mutants": [{"verdict": "killed"}]})).is_empty());
 }
 
+#[test]
+fn summary_receipt_trims_contracts_to_names_and_keeps_the_hash() {
+    let mut receipt = json!({
+        "sha256": "abc",
+        "subject": {"files": ["a.c"], "contracts": {"f": {"ensures": ["x"]}, "g": {"requires": ["y"]}}},
+    });
+    frama_c_mcp::mcp::server::receipt::trim_receipt_contracts(&mut receipt);
+    assert!(receipt["subject"].get("contracts").is_none());
+    assert_eq!(receipt["sha256"], "abc");
+    assert_eq!(receipt["subject"]["files"][0], "a.c");
+    assert_eq!(receipt["subject"]["contracts_trimmed"]["count"], 2);
+    assert_eq!(receipt["subject"]["contracts_trimmed"]["functions"], json!(["f", "g"]));
+
+    // Nothing to trim, and no panic, on a receipt without contracts.
+    let mut bare = json!({"subject": {"files": []}});
+    frama_c_mcp::mcp::server::receipt::trim_receipt_contracts(&mut bare);
+    assert!(bare["subject"].get("contracts_trimmed").is_none());
+    let mut absent = json!(null);
+    frama_c_mcp::mcp::server::receipt::trim_receipt_contracts(&mut absent);
+    assert!(absent.is_null());
+}
+
 // Parameters split at top-level commas, so a function-pointer parameter does
 // not invent formals, and an array parameter keeps its name.
 #[test]
@@ -3956,5 +3978,77 @@ fn summary_receipt_trims_goals_but_keeps_the_hash() {
     // left alone.
     let mut absent = json!(null);
     frama_c_mcp::mcp::server::receipt::trim_receipt_goals(&mut absent);
+    assert!(absent.is_null());
+}
+
+#[test]
+fn run_wp_response_caps_findings_per_category_and_counts_the_rest() {
+    // 60 goals failing one way and one failing another: the response keeps the
+    // head of each category and says how many it left out, instead of carrying
+    // every row (measured: 221 findings were 296 KB, over a client's limit).
+    let mut findings: Vec<serde_json::Value> = (0..60)
+        .map(|i| {
+            json!({
+                "id": format!("wp_failure:sg_{i}:internal_error"),
+                "severity": "high",
+                "category": "internal_error",
+                "file": "a.c",
+                "line": i + 1,
+            })
+        })
+        .collect();
+    findings.push(json!({
+        "id": "unconstrained-assigns:f:x",
+        "severity": "medium",
+        "category": "unconstrained_assigns",
+    }));
+    let report = proofread_report(findings);
+    assert_eq!(report["summary"]["finding_count"], 61);
+    let response = wp_response(WpRun {
+        tasks: json!({}),
+        report: Some(report),
+        goals: None,
+    });
+    let capped = &response["proofread_report"];
+    assert_eq!(capped["summary"]["finding_count"], 61, "the summary still counts every finding");
+    assert_eq!(capped["findings"].as_array().unwrap().len(), 11);
+    assert_eq!(capped["findings_omitted"], 50);
+    assert_eq!(capped["findings_by_category"]["internal_error"], 60);
+    assert_eq!(capped["findings_by_category"]["unconstrained_assigns"], 1);
+    assert!(capped["markdown"].as_str().unwrap().contains("50 more findings omitted"));
+}
+
+#[test]
+fn run_wp_response_leaves_a_small_report_whole() {
+    let report = proofread_report(vec![json!({
+        "id": "wp_failure:sg_1:timeout",
+        "severity": "high",
+        "category": "timeout",
+    })]);
+    let response = wp_response(WpRun {
+        tasks: json!({}),
+        report: Some(report.clone()),
+        goals: None,
+    });
+    assert_eq!(response["proofread_report"], report);
+}
+
+#[test]
+fn probe_hypotheses_are_cut_to_a_count_past_five_functions() {
+    use frama_c_mcp::mcp::server::trim_probe_hypotheses;
+    let list = |n: usize| (0..n).map(|i| json!({"function": format!("f{i}")})).collect::<Vec<_>>();
+    let mut probe = json!({"verdict": "ok", "hypotheses": list(8)});
+    trim_probe_hypotheses(&mut probe);
+    assert_eq!(probe["hypotheses"].as_array().unwrap().len(), 5);
+    assert_eq!(probe["hypotheses_trimmed"]["total_functions"], 8);
+    assert_eq!(probe["verdict"], "ok");
+
+    let mut small = json!({"hypotheses": list(5)});
+    let before = small.clone();
+    trim_probe_hypotheses(&mut small);
+    assert_eq!(small, before);
+
+    let mut absent = json!(null);
+    trim_probe_hypotheses(&mut absent);
     assert!(absent.is_null());
 }

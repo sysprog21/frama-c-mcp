@@ -309,6 +309,20 @@ fn int_literal_after(text: &str, at: usize) -> Option<i64> {
         .char_indices()
         .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && c == '-')))
         .map_or(tail.len(), |(i, _)| i);
+    // A literal that an operator carries on is only the head of an expression:
+    // "\\result < 8 * sizeof(x)" bounds the result by 32, and reading it as
+    // "< 8" invented a range of 0..7 and a lint that blamed a contract that
+    // pins its result exactly. Chained comparisons, ";", ")" and the logical
+    // "&&" and "||" end a literal; an arithmetic, shift or bitwise operator
+    // does not, so a lone "&", "|" or "^" carries it on.
+    let rest = tail[end..].trim_start();
+    let carried_on = ["*", "/", "+", "-", "%", "<<", ">>"].iter().any(|op| rest.starts_with(op))
+        || [("&", "&&"), ("|", "||"), ("^", "^^")]
+            .iter()
+            .any(|(one, doubled)| rest.starts_with(one) && !rest.starts_with(doubled));
+    if carried_on {
+        return None;
+    }
     tail[..end].parse().ok()
 }
 

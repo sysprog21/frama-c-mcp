@@ -680,13 +680,7 @@ pub fn proofread_drop_stale_retry_advice(
     let markdown = report
         .get("findings")
         .and_then(|findings| findings.as_array())
-        .map(|findings| {
-            findings
-                .iter()
-                .map(proofread_finding_markdown)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+        .map(|findings| findings_markdown(findings))
         .unwrap_or_default();
     if let Some(object) = report.as_object_mut() {
         object.insert("markdown".to_string(), json!(markdown));
@@ -757,11 +751,7 @@ pub fn proofread_report_with_basis(
     );
 
     let top = findings.first();
-    let markdown = findings
-        .iter()
-        .map(proofread_finding_markdown)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let markdown = findings_markdown(&findings);
     json!({
         "summary": {
             "finding_count": findings.len(),
@@ -772,6 +762,51 @@ pub fn proofread_report_with_basis(
         "findings": findings,
         "markdown": markdown,
     })
+}
+
+/// Findings of one category a response carries before it says "and N more".
+pub const PROOFREAD_PER_CATEGORY_CAP: usize = 10;
+
+/// The report as it goes out in a run_wp response: at most
+/// PROOFREAD_PER_CATEGORY_CAP findings of each category, the rest counted.
+///
+/// A run over a few hundred goals that all fail the same way (measured: 630
+/// goals, 196 unproved, 221 findings, 296 KB of proofread_report) returned a
+/// response over the client's tool-result limit, so the caller got neither the
+/// failure nor the counts. The findings are sorted most severe first, so
+/// keeping the head of each category keeps the worst of it; the summary still
+/// counts every finding, and "findings_by_category" and "findings_omitted" say
+/// what was left out.
+pub fn cap_proofread_report(mut report: serde_json::Value, per_category: usize) -> serde_json::Value {
+    let Some(findings) = report.get("findings").and_then(|value| value.as_array()) else {
+        return report;
+    };
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut kept = Vec::new();
+    for finding in findings {
+        let category = finding.get("category").and_then(|value| value.as_str()).unwrap_or("unknown");
+        let seen = counts.entry(category).or_insert(0);
+        *seen += 1;
+        if *seen <= per_category {
+            kept.push(finding.clone());
+        }
+    }
+    let omitted = findings.len() - kept.len();
+    if omitted == 0 {
+        return report;
+    }
+    let mut markdown = findings_markdown(&kept);
+    markdown.push_str(&format!(
+        "\n- {omitted} more findings omitted (at most {per_category} per category shown)"
+    ));
+    let counts = json!(counts);
+    if let Some(object) = report.as_object_mut() {
+        object.insert("findings".to_string(), json!(kept));
+        object.insert("findings_omitted".to_string(), json!(omitted));
+        object.insert("findings_by_category".to_string(), counts);
+        object.insert("markdown".to_string(), json!(markdown));
+    }
+    report
 }
 
 /// One classified WP failure, as the classifier above decided it.
@@ -1008,6 +1043,10 @@ fn finding_line(finding: &serde_json::Value) -> String {
         .get("line")
         .and_then(|value| value.as_u64())
         .map_or_else(|| "?".to_string(), |line| line.to_string())
+}
+
+fn findings_markdown(findings: &[serde_json::Value]) -> String {
+    findings.iter().map(proofread_finding_markdown).collect::<Vec<_>>().join("\n")
 }
 
 fn proofread_finding_markdown(finding: &serde_json::Value) -> String {
