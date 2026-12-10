@@ -173,11 +173,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        frama-c-version: ["33.0"]
+        frama-c-version: ["33.0", "34.0~beta"]
+        # Keep the 33.0 compiler pin and use the qualified 5.3.0 switch
+        # for Selenium beta. The pairing is checked before Setup OCaml.
+        # The compiler is in the cache key so the switches have separate roots.
+        include:
+          - frama-c-version: "33.0"
+            ocaml-compiler: "4.14.2"
+          - frama-c-version: "34.0~beta"
+            ocaml-compiler: "5.3.0"
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      # Before Setup OCaml, so an unsupported pair fails before a compiler is
+      # fetched. It needs nothing but the checkout.
+      - name: Validate Frama-C and OCaml matrix pair
+        run: .ci/check-frama-c-matrix-version.sh '${{ matrix.frama-c-version }}' '${{ matrix.ocaml-compiler }}'
 
       - name: Install WP provers (z3, cvc5)
         timeout-minutes: 5
@@ -188,10 +201,7 @@ jobs:
       - name: Setup OCaml
         uses: ocaml/setup-ocaml@v3
         with:
-          ocaml-compiler: "4.14.2"
-
-      - name: Validate Frama-C matrix version
-        run: .ci/check-frama-c-matrix-version.sh '${{ matrix.frama-c-version }}'
+          ocaml-compiler: ${{ matrix.ocaml-compiler }}
 
       # opam rewrites an older root's layout on first use, then exits 10 and
       # asks for a retry. setup-ocaml takes the latest opam, so key on it.
@@ -213,7 +223,7 @@ jobs:
           path: |
             ~/.opam
             _opam
-          key: ${{ runner.os }}-opam-${{ steps.opam-version.outputs.version }}-ocaml-4.14.2-frama-c-${{ matrix.frama-c-version }}-alt-ergo-2.6.3-v2
+          key: ${{ runner.os }}-opam-${{ steps.opam-version.outputs.version }}-ocaml-${{ matrix.ocaml-compiler }}-frama-c-${{ matrix.frama-c-version }}-alt-ergo-2.6.3-v2
 
       # alt-ergo is named explicitly because it is an OPTIONAL dependency of
       # frama-c, not a hard one. This step used to say "alt-ergo + why3 pulled

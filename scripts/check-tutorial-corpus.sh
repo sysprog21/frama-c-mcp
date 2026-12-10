@@ -9,10 +9,10 @@ frama_c="${FRAMA_C_BIN:-frama-c}"
 version="$(wp_gate_frama_c_version "$frama_c" "tutorial corpus")" || exit 1
 
 case "$version" in
-    31.0 | 33.0) ;;
+    31.0 | 33.0 | 34.0~beta) ;;
     *)
         echo "Unsupported tutorial corpus Frama-C version: $version" >&2
-        echo "Supported versions are 31.0 and 33.0." >&2
+        echo "Supported versions are 31.0, 33.0 and 34.0~beta." >&2
         exit 1
         ;;
 esac
@@ -32,9 +32,40 @@ expected_prover="Alt-Ergo 2.6.3"
 # version does not. If a future version ever does move a row, add a `case
 # "$version:$name"` arm above the shared table rather than duplicating all
 # eleven again.
+#
+# 34.0~beta is that case. It splits every function's `assigns` obligation into
+# `_partN` goals, each Qed-valid, so five totals grow and nothing is removed or
+# disproved: the Alt-Ergo-proved goals are unchanged (13 in bsearch.c on both).
+# Measured with -wp-cache none and Alt-Ergo 2.6.3, repeatable across runs. The
+# other six rows are identical on 33.0 and 34.0~beta and stay in the shared table.
+# abs-behaviors.c keeps its one unproved goal, typed_foo_call_my_abs_3_requires,
+# which is [Timeout] on 33.0 and [Unknown] on 34.0~beta; this gate counts and
+# does not read the status, so the row is unaffected.
 expected_baseline()
 {
     local name="$1"
+    case "$version:$name" in
+        34.0~beta:abs-behaviors.c)
+            echo "19 20 5"
+            return
+            ;;
+        34.0~beta:triangle-behaviors.c)
+            echo "97 97 10"
+            return
+            ;;
+        34.0~beta:loops.c)
+            echo "52 52 5"
+            return
+            ;;
+        34.0~beta:bsearch.c)
+            echo "35 35 5"
+            return
+            ;;
+        34.0~beta:modular-group)
+            echo "32 32 5"
+            return
+            ;;
+    esac
     case "$name" in
         swap-frame.c) echo "57 57 5" ;;
         abs-behaviors.c) echo "15 16 5" ;;

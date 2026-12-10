@@ -410,6 +410,16 @@ async fn self_check_live_reports_frama_c_when_available() {
             assert_eq!(payload["ast_utils"]["status"], "loaded");
             assert!(requests.iter().any(|r| r["status"] == "present"));
             assert!(requests.iter().all(|r| r["status"] != "not_probed"));
+            if matches!(payload["frama_c"]["major"].as_u64(), Some(33 | 34)) {
+                let partition = requests.iter()
+                    .find(|row| row["request"] == "kernel.parameters.getEvaPartitionHistory")
+                    .expect("Eva partition readback is a required operation");
+                assert_eq!(partition["status"], "present", "{partition:?}");
+                if payload["frama_c"]["major"] == 34 {
+                    assert_eq!(partition["via"], "kernel.parameters.getEvaPartitionPath");
+                }
+                assert!(!requests.iter().any(|row| row["request"] == "kernel.parameters.getEvaPartitionPath"));
+            }
         }
         Some("error") => {
             match payload["ast_utils"]["status"].as_str() {

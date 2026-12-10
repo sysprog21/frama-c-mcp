@@ -76,8 +76,41 @@ fn normalize_acsl_empty_string() {
 fn a_decl_marker_converts_to_the_pvdecl_form() {
     assert_eq!(pvdecl_marker("#F26").unwrap(), "#v26");
     assert_eq!(pvdecl_marker("#F0").unwrap(), "#v0");
-    for wrong in ["#v26", "#s4", "#p10", "F26", ""] {
+    for wrong in ["#v26", "#s4", "#p10", "F26", "", "code:#v26", "code:#s4", "code:F26"] {
         assert!(pvdecl_marker(wrong).is_err(), "{wrong}");
+    }
+}
+
+/// Frama-C 34 spells every marker "code:#F26" and WP's tags carry the same
+/// namespace, so the conversion keeps it rather than dropping or doubling it.
+#[test]
+fn a_namespaced_decl_marker_converts_with_its_namespace() {
+    assert_eq!(pvdecl_marker("code:#F26").unwrap(), "code:#v26");
+    assert_eq!(pvdecl_marker("code:#F0").unwrap(), "code:#v0");
+    assert!(pvdecl_marker("code:code:#F26").is_err());
+}
+
+/// The namespace is dropped only to read a marker's type, and only when a "#"
+/// follows it. The marker the server sent is never rewritten.
+#[test]
+fn bare_marker_strips_only_a_leading_namespace_before_a_hash() {
+    assert_eq!(bare_marker("code:#F26"), "#F26");
+    assert_eq!(bare_marker("#F26"), "#F26");
+    assert_eq!(bare_marker("code:"), "code:");
+    assert_eq!(bare_marker(""), "");
+    assert_eq!(bare_marker("code:F26"), "code:F26");
+    assert_eq!(bare_marker("xcode:#F26"), "xcode:#F26");
+    assert_eq!(bare_marker("code:code:#F26"), "code:code:#F26");
+}
+
+#[test]
+fn a_namespaced_marker_is_read_by_its_type_letter() {
+    assert_eq!(marker_kind(Some("code:#s4")), "statement");
+    assert_eq!(marker_kind(Some("code:#v28")), "declaration");
+    assert_eq!(marker_kind(Some("code:#p10")), "other");
+    assert_eq!(marker_stmt_id("code:#s4"), Some(4));
+    for malformed in ["code:#sabc", "code:#s", "code:s4", "code:#v28"] {
+        assert_eq!(marker_stmt_id(malformed), None, "{malformed}");
     }
 }
 
@@ -723,3 +756,11 @@ fn random_hex_does_not_collide_across_rapid_calls() {
     }
 }
 
+
+/// A namespaced marker is still a marker, not a function name a reader can use.
+#[test]
+fn a_namespaced_marker_is_not_a_goal_owner() {
+    assert_eq!(goal_owner_name(&json!({"fct": "main"})), Some("main"));
+    assert_eq!(goal_owner_name(&json!({"scope": "#F24"})), None);
+    assert_eq!(goal_owner_name(&json!({"scope": "code:#F24"})), None);
+}

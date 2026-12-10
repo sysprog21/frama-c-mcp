@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
+use crate::mcp::server::bare_marker;
 use crate::state::sha256_hex;
 
 pub fn classify_wp_goal(goal: &serde_json::Value) -> (String, Option<String>) {
@@ -116,29 +117,21 @@ fn classify_failure_reason(
     from_cache: bool,
     push_evidence: &mut impl FnMut(&str, serde_json::Value),
 ) -> (&'static str, &'static str, &'static str) {
-    // A terminates goal that timed out, and only that: it is the measured shape
-    // of a missing measure. A FAILED or setup-shaped one is a backend or
-    // configuration fault like any other goal's and falls through to those
-    // branches, which send the caller to self_check rather than to a variant.
-    let terminates_timed_out = goal_kind == "terminates"
+    // Arsenic reports both unproved bubble-sort termination goals as
+    // TIMEOUT. Selenium can report one as UNKNOWN. Both need termination
+    // advice; FAILED or setup errors still reach the backend diagnosis.
+    let termination_open = goal_kind == "terminates"
         && (crate::mcp::status::status_is_timeout(normalized_status)
-            || crate::mcp::status::status_is_timeout(raw_status));
-    let classification = if terminates_timed_out {
-        // Ahead of the timeout branch, because that is how these arrive.
-        // Measured on Frama-C 33: a loop with no variant and a recursion with
-        // no decreases both leave their terminates goal as Timeout, and no
-        // budget closes it, since the fact the prover would need was never
-        // written. The default "terminates \true" is proved as if written.
+            || crate::mcp::status::status_is_timeout(raw_status)
+            || raw_status.eq_ignore_ascii_case("unknown"));
+    let classification = if termination_open {
         push_evidence("goal_kind", json!(goal_kind));
         (
             "termination_unproved",
             "high",
-            "This is the function's terminates obligation, which Frama-C 33 generates for the \
-             default \"terminates \\true\" as if it were written, and a longer timeout will not \
-             close it. One of three things is missing: a loop variant on a loop in the body, a \
-             decreases clause on a recursive function (WP warns \"Missing decreases clause\"), \
-             or a terminates clause on a callee that may not return. Add the measure, or state \
-             the condition under which the function terminates as its own terminates clause.",
+            "This is the function's termination obligation. Inspect the sequent for a missing \
+             loop variant, a decreases clause on recursion, or a callee termination condition. \
+             Supply the needed measure or state the inputs under which the function terminates.",
         )
     } else if crate::mcp::status::status_is_timeout(normalized_status)
         || crate::mcp::status::status_is_timeout(raw_status)
@@ -1227,7 +1220,7 @@ pub fn goal_scope_key(goal: &serde_json::Value) -> &str {
 /// how "is a marker an owner" came to be answered differently at each.
 pub fn goal_owner_name(goal: &serde_json::Value) -> Option<&str> {
     let owner = goal_scope_key(goal);
-    (!owner.is_empty() && !owner.starts_with('#')).then_some(owner)
+    (!owner.is_empty() && !bare_marker(owner).starts_with('#')).then_some(owner)
 }
 
 /// Whether WP replayed this goal's verdict from its cache instead of proving

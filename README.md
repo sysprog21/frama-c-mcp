@@ -69,8 +69,8 @@ at it. The plugin and Frama-C must be installed in the same opam switch.
 
 ### Prerequisites
 
-- Frama-C 32.1 or newer (CI exercises 33.0)
-- OCaml 4.14.2, opam, and dune >= 3.0
+- Frama-C 33.0 or 34.0~beta for the CI-tested socket workflows. Frama-C 32.1 is the plug-in build floor.
+- OCaml 4.14.2 for 33.0 or OCaml 5.3.0 for the Selenium beta CI lane, plus opam and dune
 - Rust 2021 toolchain
 - WP provers: Alt-Ergo, with Z3 and CVC5 optional
 

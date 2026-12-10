@@ -94,7 +94,8 @@ const CORE_REQUESTS: &[RequestSpec] = &[
     ("kernel", "kernel.ast.fetchGlobals", ProbeKind::Get),
     ("kernel", "kernel.ast.reloadFunctions", ProbeKind::Get),
     ("kernel", "kernel.ast.reloadGlobals", ProbeKind::Get),
-    ("kernel", "kernel.ast.getDeclarations", ProbeKind::Get),
+    ("kernel", "kernel.ast.reloadDeclAttributes", ProbeKind::Get),
+    ("kernel", "kernel.ast.fetchDeclAttributes", ProbeKind::Get),
     ("kernel", "kernel.ast.printDeclaration", ProbeKind::Get),
     ("kernel", "kernel.properties.fetchStatus", ProbeKind::Get),
     ("kernel", "kernel.properties.reloadStatus", ProbeKind::Get),
@@ -230,6 +231,7 @@ pub fn known_request_names() -> Vec<&'static str> {
         .map(|&(_, request, _)| request)
         .chain(PARAMETER_REQUESTS.iter().map(|&(_, request, _)| request))
         .chain(analysis::EVA_READBACK_REQUESTS.iter().map(|&(_, request)| request))
+        .chain(std::iter::once(analysis::EVA_PARTITION_PATH))
         .chain(AST_UTILS_REQUESTS.iter().map(|&(request, _, _)| request))
         .chain(UNPROBED_REQUESTS.iter().map(|&(request, _)| request))
         .collect()
@@ -247,7 +249,7 @@ fn probe_payload(request: &str) -> serde_json::Value {
     match request {
         "kernel.ast.reloadFunctions"
         | "kernel.ast.reloadGlobals"
-        | "kernel.ast.getDeclarations"
+        | "kernel.ast.reloadDeclAttributes"
         | "kernel.properties.reloadStatus"
         | "kernel.services.getLogs"
         | "plugins.callgraph.getCallgraph"
@@ -258,6 +260,7 @@ fn probe_payload(request: &str) -> serde_json::Value {
         | "plugins.wp.getProvers" => json!(null),
         "kernel.ast.fetchFunctions"
         | "kernel.ast.fetchGlobals"
+        | "kernel.ast.fetchDeclAttributes"
         | "kernel.properties.fetchStatus"
         | "plugins.wp.fetchGoals" => json!(1),
         "kernel.ast.printDeclaration" => json!("main"),
@@ -407,22 +410,17 @@ pub fn request_probe_status(
 ) -> serde_json::Value {
     let (status, error) = match result {
         Ok(_) => ("present", None),
-        Err(FramaCError::Rejected { .. }) => ("missing", Some("request rejected".to_string())),
+        Err(error) if error.is_missing_request() => {
+            let detail = match error {
+                FramaCError::ServerError { msg, .. } => msg,
+                _ => "request rejected".to_string(),
+            };
+            ("missing", Some(detail))
+        }
 
         // A server that knows the request but dislikes the probe payload still
         // proves the request is registered.
-        Err(FramaCError::ServerError { msg, .. }) => {
-            let lower = msg.to_ascii_lowercase();
-            let status = if lower.contains("unknown request")
-                || lower.contains("request not found")
-                || lower.contains("unbound request")
-            {
-                "missing"
-            } else {
-                "present"
-            };
-            (status, Some(msg))
-        }
+        Err(FramaCError::ServerError { msg, .. }) => ("present", Some(msg)),
         Err(e) => ("error", Some(e.to_string())),
     };
 
@@ -507,39 +505,53 @@ async fn probe_requests(
             results.push(not_probed_status(&req, "not a public MCP dependency"));
             continue;
         }
-        let data = probe_payload(req.request);
         let id = format!("{id_prefix}.{}", results.len());
-        let command = match req.kind {
-            ProbeKind::Get => codec::FramaCCommand::Get {
-                id: id.clone(),
-                request: req.request.to_string(),
-                data,
-            },
-            ProbeKind::Set => codec::FramaCCommand::Set {
-                id: id.clone(),
-                request: req.request.to_string(),
-                data,
-            },
-            ProbeKind::Exec => codec::FramaCCommand::Exec {
-                id: id.clone(),
-                request: req.request.to_string(),
-                data,
-            },
-        };
-        let command = codec::encode_command(&command);
-        let timeout = match req.kind {
-            ProbeKind::Get => Duration::from_secs(5),
-            ProbeKind::Set | ProbeKind::Exec => Duration::from_millis(500),
-        };
-        let accept_on_timeout = !matches!(req.kind, ProbeKind::Get);
-        let result = match transport.send_frame(&command).await {
-            Ok(()) => wait_for_probe_response(&mut transport, &id, timeout, accept_on_timeout).await,
-            Err(e) => Err(e),
-        };
-        results.push(request_probe_status(&req, result));
+        results.push(probe_required_request(&mut transport, &req, &id).await);
     }
     let _ = transport.close().await;
     results
+}
+
+async fn probe_required_request(
+    transport: &mut Transport,
+    request: &RequiredRequest,
+    id: &str,
+) -> serde_json::Value {
+    let result = probe_request(transport, request.request, request.kind, id).await;
+    if let Some(replacement) = analysis::eva_readback_replacement(request.request)
+        .filter(|_| result.as_ref().is_err_and(FramaCError::is_missing_request))
+    {
+        let fallback_id = format!("{id}.fallback");
+        let fallback = probe_request(transport, replacement, request.kind, &fallback_id).await;
+        let mut status = request_probe_status(request, fallback);
+        if status["status"] == "present" {
+            status["via"] = json!(replacement);
+        }
+        return status;
+    }
+    request_probe_status(request, result)
+}
+
+async fn probe_request(
+    transport: &mut Transport,
+    request: &str,
+    kind: ProbeKind,
+    id: &str,
+) -> Result<serde_json::Value, FramaCError> {
+    let data = probe_payload(request);
+    let request = request.to_string();
+    let id_owned = id.to_string();
+    let command = match kind {
+        ProbeKind::Get => codec::FramaCCommand::Get { id: id_owned, request, data },
+        ProbeKind::Set => codec::FramaCCommand::Set { id: id_owned, request, data },
+        ProbeKind::Exec => codec::FramaCCommand::Exec { id: id_owned, request, data },
+    };
+    let timeout = match kind {
+        ProbeKind::Get => Duration::from_secs(5),
+        ProbeKind::Set | ProbeKind::Exec => Duration::from_millis(500),
+    };
+    transport.send_frame(&codec::encode_command(&command)).await?;
+    wait_for_probe_response(transport, id, timeout, !matches!(kind, ProbeKind::Get)).await
 }
 
 async fn wait_for_probe_response(

@@ -126,9 +126,10 @@ Core reasons for choosing A:
 - Transmission: Unix Socket, custom framing (`S`+3 hex / `L`+7 hex length prefix)
 - `SET`/`EXEC` queued asynchronous - POLL is required to get the intermediate SIGNAL and the final result
 
-The supported range is Frama-C 32.1 through 33.0: 32.1 is the oldest the
-ast-utils plugin compiles against, and 33.0 is what CI measures proof counts
-under. Kernel APIs moved between the two. `ast-utils/src/ast_utils_compat.ml` wraps
+CI exercises the socket workflow and proof fixtures on Frama-C 33.0 and
+34.0~beta. It also builds ast-utils against Frama-C 32.1, the plug-in floor.
+The [qualification report](test-reports/frama-c-34-beta.md) tracks the
+remaining Germanium socket API gaps. Kernel APIs vary across these releases. `ast-utils/src/ast_utils_compat.ml` wraps
 function-level API differences such as locations, `Cil.mkBinOp` and C type accessors, and
 `ast-utils/src/ast_utils_export.ml` carries the two that a wrapper cannot, the
 integer and float kind match arms, where a constructor exists on only one
@@ -139,10 +140,12 @@ arm. The indirection is the point: an action whose inputs dune cannot see gets
 replayed from cache, so a lookup inside the script would pin the arm to
 whichever switch built the tree first.
 
-The framing and command set above are unchanged between Frama-C 31.0 and 33.0.
-Request names are not: 33.0 rejects the `plugins.eva.general.*` group that 31.0
-used, and drops `plugins.wp.setProvers`. The client tries the 33.0 name first
-and falls back where a fallback exists. `frama-c -server-doc <dir>` regenerates
+The framing and command set above are unchanged through Selenium beta.
+Arsenic moved requests out of `plugins.eva.general.*` and removed
+`plugins.wp.setProvers`. Selenium prefixes AST handles with `code:` and
+renames the Eva partition-history getter. The client passes native handles
+back to their server and falls back to a renamed getter when the primary
+request is absent. `frama-c -server-doc <dir>` regenerates
 the full request list from the installed Frama-C, which is the only version of
 it worth trusting; `self_check` probes the subset this server depends on, and
 `UNPROBED_REQUESTS` in `src/mcp/selfcheck.rs` names the ones it deliberately

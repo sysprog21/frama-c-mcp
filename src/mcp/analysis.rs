@@ -262,7 +262,7 @@ pub const EVA_READBACK_REQUESTS: &[(&str, &str)] = &[
     ),
     (
         "partition_history",
-        "kernel.parameters.getEvaPartitionHistory",
+        EVA_PARTITION_HISTORY,
     ),
     ("auto_loop_unroll", "kernel.parameters.getEvaAutoLoopUnroll"),
     ("min_loop_unroll", "kernel.parameters.getEvaMinLoopUnroll"),
@@ -284,6 +284,15 @@ pub const EVA_READBACK_REQUESTS: &[(&str, &str)] = &[
         "kernel.parameters.getEvaOctagonThroughCalls",
     ),
 ];
+
+const EVA_PARTITION_HISTORY: &str = "kernel.parameters.getEvaPartitionHistory";
+pub(super) const EVA_PARTITION_PATH: &str = "kernel.parameters.getEvaPartitionPath";
+
+/// Selenium registers the renamed getter and keeps the old CLI spelling as a
+/// deprecated alias. Both getters return the same integer where registered.
+pub(super) fn eva_readback_replacement(request: &str) -> Option<&'static str> {
+    (request == EVA_PARTITION_HISTORY).then_some(EVA_PARTITION_PATH)
+}
 
 /// The goal and alarm arrays as check reports them: summarized unless the
 /// caller asked for "full". Taken by value, because the full arrays are the
@@ -368,6 +377,19 @@ pub fn eva_lib_entry(main_function: &str) -> bool {
     main_function != "main"
 }
 
+async fn read_eva_option(client: &FramaCClient, request: &str) -> Result<serde_json::Value, String> {
+    let result = client.get(request, json!(null)).await;
+    let (Err(error), Some(replacement)) = (&result, eva_readback_replacement(request)) else {
+        return result.map_err(|error| error.to_string());
+    };
+    if !error.is_missing_request() {
+        return Err(error.to_string());
+    }
+    client.get(replacement, json!(null)).await.map_err(|fallback_error| {
+        format!("{request}: {error}; {replacement}: {fallback_error}")
+    })
+}
+
 /// What EVA actually ran with, read back rather than asserted.
 ///
 /// The settings live on the Frama-C process and outlive one call. A profile
@@ -387,9 +409,10 @@ pub fn eva_lib_entry(main_function: &str) -> bool {
 async fn read_effective_eva_options(client: &FramaCClient) -> serde_json::Value {
     let mut effective = serde_json::Map::new();
     for (key, request) in EVA_READBACK_REQUESTS {
-        let value = match client.get(request, json!(null)).await {
+        let result = read_eva_option(client, request).await;
+        let value = match result {
             Ok(value) => value,
-            Err(error) => json!({"unavailable": error.to_string()}),
+            Err(error) => json!({"unavailable": error}),
         };
         effective.insert((*key).to_string(), value);
     }
@@ -432,18 +455,26 @@ async fn get_eva_callers(
     client: &FramaCClient,
     declaration: &str,
 ) -> Result<serde_json::Value, FramaCError> {
-    match client
+    let mut callers = match client
         .get("plugins.eva.ast.getCallers", json!(declaration))
         .await
     {
-        Ok(value) => Ok(value),
-        Err(FramaCError::Rejected { .. }) => {
-            client
-                .get("plugins.eva.general.getCallers", json!(declaration))
-                .await
+        Err(error) if error.is_missing_request() => {
+            client.get("plugins.eva.general.getCallers", json!(declaration)).await
         }
-        Err(err) => Err(err),
+        other => other,
+    }?;
+    // Arsenic exposes stmt.sid as "rank". Selenium removes the field but
+    // still carries the same sid in the statement-start marker.
+    for row in callers.as_array_mut().into_iter().flatten() {
+        let rank = row["stmt"].as_str()
+            .and_then(|marker| bare_marker(marker).strip_prefix("#k"))
+            .and_then(|sid| sid.parse::<u64>().ok());
+        if let Some(rank) = rank.filter(|_| row.get("rank").is_none()) {
+            row["rank"] = json!(rank);
+        }
     }
+    Ok(callers)
 }
 
 pub fn tool_result_json(result: CallToolResult) -> serde_json::Value {

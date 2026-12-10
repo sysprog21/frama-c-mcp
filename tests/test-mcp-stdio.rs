@@ -34,6 +34,7 @@ mod harness;
 #[path = "support/receipt.rs"]
 mod receipt_fixture;
 
+use frama_c_mcp::mcp::server::bare_marker;
 use frama_c_mcp::mcp::server::receipt::{ISOLATED_RETRY_NO_AST, RECEIPT_SCHEMA};
 
 use std::path::{Path, PathBuf};
@@ -602,10 +603,19 @@ async fn read_only_list_tools_return_stable_shapes() {
         annotation
     );
 
-    let err = raw_call(&client, "list", json!({"kind": "declarations"}))
+    // Answered from the declAttributes table, the only declarations request
+    // 33.0 and 34.0~beta register. Markers are not asserted: 34.0~beta
+    // prefixes them with "code:".
+    let declarations = call_tool_json(&client, "list", json!({"kind": "declarations"}))
         .await
-        .expect_err("list(kind=declarations) should report unavailable request");
-    assert!(err.contains("kernel.ast.getDeclarations"), "{err}");
+        .expect("list(kind=declarations)");
+    let declarations = declarations.as_array().expect("declarations array");
+    assert!(!declarations.is_empty(), "{declarations:?}");
+    for row in declarations {
+        for key in ["decl", "kind", "self", "name", "label", "source"] {
+            assert!(row.get(key).is_some(), "{key} missing from {row}");
+        }
+    }
 
     let _ = client.cancel().await;
 }
@@ -1981,38 +1991,21 @@ async fn wp_messages_that_void_a_proof_block_the_verdict() {
     }
 }
 
-/// The major version of the Frama-C the server will spawn, from the same PATH.
+/// The major version of the Frama-C the stdio harness will spawn.
 fn installed_frama_c_major() -> u32 {
-    let output = std::process::Command::new("frama-c").arg("-version").output().unwrap();
+    let binary = std::env::var_os("FRAMA_C_BIN").unwrap_or_else(|| "frama-c".into());
+    let output = std::process::Command::new(binary).arg("-version").output().unwrap();
     String::from_utf8_lossy(&output.stdout)
         .split(|c: char| !c.is_ascii_digit())
         .find_map(|part| part.parse().ok())
         .expect("frama-c -version printed no number")
 }
 
-/// What check reports for the bit-field and allocation fixtures through the
-/// server, on Frama-C below 34.
-///
-/// 33.0 prints no bit-field warning, so none is classified, and prints WP's
-/// allocation warning for \fresh, \freeable and \allocable; the allocates and
-/// frees clauses themselves are silent there and are caught from the property
-/// table. The clean control carries neither code.
-///
-/// This route is measured on 33.0. The 32.1 and 34.0 beta CLI evidence is
-/// exercised separately in check-gaps.rs.
+/// Selenium warns for bit-field accesses, while Arsenic is silent. Both
+/// releases report the allocation evidence and keep the clean control clear.
 #[tokio::test]
 async fn bitfield_and_allocation_diagnostics_per_frama_c_version() {
     let major = installed_frama_c_major();
-    // Measured on 34.0 beta: this checkout's server cannot run WP there at
-    // all, even for the clean control (WP_NOT_RUN, "expected an AST.Decl marker
-    // like #F26, got \"code:#F22\""). That is a separate incompatibility, so
-    // 34's behaviour is pinned by recorded CLI logs in the unit test
-    // recorded_cli_logs_classify_per_frama_c_version, and this test asserts
-    // the server route only where the server works.
-    if major >= 34 {
-        eprintln!("skipped: the server route does not run WP on Frama-C {major}");
-        return;
-    }
     let codes_of = |result: &Value| -> Vec<(String, String)> {
         result["incomplete"]
             .as_array()
@@ -2071,14 +2064,16 @@ async fn bitfield_and_allocation_diagnostics_per_frama_c_version() {
 
     let bitfield = run("wp-bitfield.c", None).await;
     let bitfield_codes = codes_of(&bitfield);
-    // 33.0 prints no bit-field warning, so none is classified, and that
-    // absence is not evidence that WP models the access.
-    assert!(!has(&bitfield_codes, "WP_UNSOUND_ENCODING", None), "{bitfield:?}");
+    assert_eq!(
+        has(&bitfield_codes, "WP_UNSOUND_ENCODING", Some("message")),
+        major >= 34,
+        "{bitfield:?}",
+    );
 
     let model = run("wp-alloc-model.c", None).await;
     assert!(has(&codes_of(&model), "WP_ALLOCATION_UNMODELED", None), "{model:?}");
 
-    // Silent on 33.0, so the only evidence is the property table's.
+    // The structural property-table finding is available on both releases.
     let custom = run("wp-alloc-custom.c", None).await;
     assert!(
         has(&codes_of(&custom), "WP_ALLOCATION_UNMODELED", Some("property_table")),
@@ -2321,8 +2316,8 @@ async fn context_marker_at_resolves_a_source_position() {
         .as_i64()
         .unwrap_or_else(|| panic!("{statement:?}"));
     assert_eq!(
-        statement["marker"],
-        json!(format!("#s{stmt_id}")),
+        bare_marker(statement["marker"].as_str().expect("statement marker")),
+        format!("#s{stmt_id}"),
         "stmt_id is the marker's digits, and that is what makes it usable: {statement:?}"
     );
 
@@ -5586,11 +5581,12 @@ async fn tutorial_modular_sandbox_uses_header_contracts() {
             .count();
         total += goals.len();
     }
-    assert_eq!(
-        (proved, total),
-        (28, 28),
-        "tutorial modular WP baseline changed"
-    );
+    // Selenium splits four additional assigns goals, all discharged by Qed.
+    let expected = match installed_frama_c_major() {
+        34 => 32,
+        _ => 28,
+    };
+    assert_eq!((proved, total), (expected, expected), "tutorial modular WP baseline changed");
 
     let _ = client.cancel().await;
 }
@@ -5656,6 +5652,7 @@ async fn check_running_eva_alone_accepts_ilevel_and_echoes_options() {
         .clone();
 
     assert_eva_run_shape(&result);
+    assert!(result["effective_options"]["partition_history"].is_number(), "{result:?}");
     assert_eq!(result["requested_options"]["main_function"], "eva_main");
     assert_eq!(result["requested_options"]["slevel"], 8);
     assert_eq!(result["requested_options"]["ilevel"], 16);
@@ -6352,7 +6349,9 @@ async fn context_callers_returns_stable_shape_after_eva() {
     assert!(caller["caller"].as_str().is_some(), "{:?}", caller);
     assert!(caller["callee"].as_str().is_some(), "{:?}", caller);
     assert!(caller["stmt"].as_str().is_some(), "{:?}", caller);
-    assert!(caller["rank"].as_u64().is_some(), "{:?}", caller);
+    let marker = caller["stmt"].as_str().expect("statement marker");
+    let sid = bare_marker(marker).strip_prefix("#k").expect("statement-start marker");
+    assert_eq!(caller["rank"].as_u64(), Some(sid.parse().expect("numeric sid")), "{caller:?}");
 
     let _ = client.cancel().await;
 }
@@ -8882,21 +8881,36 @@ async fn a_run_can_be_capped_or_cancelled_when_its_timeout_was_too_high() {
     // The other way out, against a run that is genuinely in flight. Both calls
     // are outstanding at once, which is the only way a cancel is reachable and
     // is also what makes the assertions after it matter.
-    let long_run = call_tool_json(&client, "run_wp", json!({
-        "functions": ["slow"],
-        "timeout": 60,
-        "cache": "None",
-    }));
-    let canceller = async {
-        // Late enough that config, RTE generation and scheduling are done, so
-        // there is a queue to empty rather than an empty one to no-op on.
-        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-        call_tool_json(&client, "run_wp", json!({"cancel": true})).await
+    let (stopped, stopped_after, cancelled) = {
+        let long_run = call_tool_json(&client, "run_wp", json!({
+            "functions": ["slow"],
+            "timeout": 60,
+            "cache": "None",
+        }));
+        tokio::pin!(long_run);
+        let long_run_started = std::time::Instant::now();
+        // A cancel that lands before the run reaches the scheduler empties nothing
+        // and leaves no mark, so one fixed delay is a guess about how fast this
+        // machine is: a slow runner gets past it before there is a queue, and the
+        // run then spends the whole prover timeout. Cancel again every few seconds
+        // until the run returns. Only a cancel after scheduling can end it early,
+        // so the bound below still says the cancel reached WP. A persistent
+        // no-op still spends the whole timeout and fails that bound.
+        let mut cancelled = None;
+        let (stopped, stopped_after) = loop {
+            tokio::select! {
+                // The run wins a tie, and its time is taken when it returns, so
+                // a cancel sent just before it does not count against the bound.
+                biased;
+                run = &mut long_run => break (run, long_run_started.elapsed()),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(6)) => {
+                    cancelled = Some(call_tool_json(&client, "run_wp", json!({"cancel": true})).await.unwrap());
+                }
+            }
+        };
+        let cancelled = cancelled.expect("the run returned before any cancel was sent");
+        (stopped, stopped_after, cancelled)
     };
-    let long_run_started = std::time::Instant::now();
-    let (stopped, cancelled) = tokio::join!(long_run, canceller);
-    let stopped_after = long_run_started.elapsed();
-    let cancelled = cancelled.unwrap();
     assert_eq!(cancelled["cancelled"], true, "{cancelled:?}");
 
     // Shape, not emptiness: the counters come back after the queue was dropped,
@@ -11134,10 +11148,8 @@ async fn advice_is_carried_once_per_category_over_the_wire() {
             .or_default() += 1;
     }
     //
-    // Two categories since termination_unproved was split out of timeout:
-    // bubble_sort's loops carry no variant, so their terminates goals time out
-    // for want of a measure rather than of time, and are classified as such.
-    // Those are fixed by the fixture's text, so their count is pinned exactly.
+    // Both releases leave the two termination obligations open. Selenium
+    // can report UNKNOWN for one of them where Arsenic reports TIMEOUT.
     let terminates = by_category.get("termination_unproved").copied().unwrap_or(0);
     assert_eq!(
         (by_category.get("timeout").copied().unwrap_or(0) + terminates, terminates),

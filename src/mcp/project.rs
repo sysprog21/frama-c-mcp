@@ -1129,16 +1129,22 @@ impl FramaCMcpServer {
             })
     }
 
+    /// Declarations as the kernel's declAttributes table reports them: decl,
+    /// kind, self, name, label and source per row.
+    ///
+    /// kernel.ast.getDeclarations is registered by neither 33.0 nor
+    /// 34.0~beta, so the table's reload and fetch pair is the request that
+    /// answers on both. Markers are passed through as the server wrote them,
+    /// including the "code:" prefix 34.0~beta adds.
     async fn list_declarations_payload(&self) -> Result<serde_json::Value, McpError> {
-        (self.require_client().await?)
-            .get("kernel.ast.getDeclarations", json!(null))
-            .await
-            .map_err(|_| {
-                McpError::internal_error(
-                    "kernel.ast.getDeclarations not available in this Frama-C version",
-                    None,
-                )
-            })
+        let client = self.require_client().await?;
+        let entries = reload_fetch(
+            &client,
+            "kernel.ast.reloadDeclAttributes",
+            "kernel.ast.fetchDeclAttributes",
+        )
+        .await?;
+        Ok(serde_json::Value::Array(entries))
     }
 
     #[tool(

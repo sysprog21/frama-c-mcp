@@ -1147,6 +1147,29 @@ fn process_metadata_payload(process: ProcessMetadata) -> serde_json::Value {
     })
 }
 
+/// The namespace Frama-C 34 puts in front of every AST marker it emits:
+/// "code:#F28" where 33 says "#F28".
+const MARKER_NAMESPACE: &str = "code:";
+
+/// A marker without the optional 34 namespace, for the local logic that reads
+/// its type letter or compares it with a marker built here.
+///
+/// Markers themselves travel to and from the server untouched, in whichever
+/// form it used, so a request echoes exactly what the server printed. Only a
+/// leading "code:" is removed, and only when a "#" follows it, so text that
+/// merely starts with those letters is returned as it is.
+pub fn bare_marker(marker: &str) -> &str {
+    split_marker_namespace(marker).1
+}
+
+fn split_marker_namespace(marker: &str) -> (&str, &str) {
+    let bare = marker.strip_prefix(MARKER_NAMESPACE).filter(|rest| rest.starts_with('#'));
+    match bare {
+        Some(bare) => (MARKER_NAMESPACE, bare),
+        None => ("", marker),
+    }
+}
+
 /// What a Frama-C marker prefix says the marker is.
 ///
 /// Only the two an agent acts on are named. `#s` is a statement, the one that
@@ -1158,7 +1181,7 @@ pub fn marker_kind(marker: Option<&str>) -> &'static str {
     match marker {
         None => "none",
         Some(marker) if marker_stmt_id(marker).is_some() => "statement",
-        Some(marker) if marker.starts_with("#v") => "declaration",
+        Some(marker) if bare_marker(marker).starts_with("#v") => "declaration",
         Some(_) => "other",
     }
 }
@@ -1170,7 +1193,7 @@ pub fn marker_kind(marker: Option<&str>) -> &'static str {
 /// Testing the `#s` prefix alone would call `#sabc` a statement and then hand
 /// back no id for it, which is a shape no caller should have to handle.
 pub fn marker_stmt_id(marker: &str) -> Option<i64> {
-    let digits = marker.strip_prefix("#s")?;
+    let digits = bare_marker(marker).strip_prefix("#s")?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -1625,13 +1648,16 @@ pub fn effective_wp_par_from(
 
 /// Turn an AST.Decl marker into the PVDecl one WP wants: `#F26` becomes `#v26`.
 ///
+/// A 34 namespace is kept, since WP's tags carry it too: "code:#F26" becomes
+/// "code:#v26".
+///
 /// WP refuses the AST.Decl form outright, with `invalid marker ("#F26")`. A
 /// substring replace would also rewrite an `#F` appearing anywhere else in the
 /// string, so this only accepts the prefix and says so when it is not there.
 pub fn pvdecl_marker(declaration: &str) -> Result<String, McpError> {
-    declaration
-        .strip_prefix("#F")
-        .map(|vid| format!("#v{vid}"))
+    let (namespace, bare) = split_marker_namespace(declaration);
+    bare.strip_prefix("#F")
+        .map(|vid| format!("{namespace}#v{vid}"))
         .ok_or_else(|| {
             McpError::internal_error(
                 format!("expected an AST.Decl marker like #F26, got {declaration:?}"),
@@ -3312,7 +3338,7 @@ async fn start_wp_proofs(
         // generates every goal of the function. run_wp passes property markers
         // when prop narrowed the run, and has already printed the enclosing
         // declarations, which is what registers the markers in the tag table.
-        let marker = if decl_marker.starts_with("#p") {
+        let marker = if bare_marker(decl_marker).starts_with("#p") {
             decl_marker.clone()
         } else {
             client

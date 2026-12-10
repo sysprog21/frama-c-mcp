@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use frama_c_mcp::mcp::server::propose::{function_frame, Frame};
+use frama_c_mcp::mcp::server::propose::{already_annotated, function_frame, Frame};
 
 #[test]
 fn function_frame_keeps_pointer_writes_and_callee_assigns() {
@@ -24,4 +24,16 @@ fn function_frame_omits_local_scalar_writes() {
     }));
 
     assert!(matches!(frame, Frame::Writes(targets) if targets.is_empty()));
+}
+
+/// The loop marker is built here as "#k<id>"; Frama-C 34 reports the same
+/// loop's annotation as "code:#k<id>", and both must match it.
+#[test]
+fn a_loop_annotation_matches_with_or_without_the_namespace() {
+    for reported in ["#k7", "code:#k7"] {
+        let annotations = json!([{"kind": "assigns", "kinstr_marker": reported}]);
+        assert!(already_annotated(&annotations, "assigns", Some("#k7")), "{reported}");
+        assert!(!already_annotated(&annotations, "assigns", Some("#k8")), "{reported}");
+        assert!(!already_annotated(&annotations, "assigns", None), "{reported}");
+    }
 }

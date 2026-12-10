@@ -3919,6 +3919,16 @@ fn an_unproved_terminates_goal_is_a_missing_measure_not_a_slow_prover() {
     let finding = classify_wp_failure_from_goal(&goal, Some("spin"));
     assert_eq!(finding["category"], "termination_unproved", "{finding}");
 
+    let selenium = json!({
+        "wpo": "typed_bubble_sort_terminates",
+        "name": "Termination-condition",
+        "status": "UNKNOWN",
+        "normalized_status": "unknown",
+        "predicate": "requires the loops to terminate",
+    });
+    let finding = classify_wp_failure_from_goal(&selenium, Some("bubble_sort"));
+    assert_eq!(finding["category"], "termination_unproved", "{finding}");
+
     // A terminates goal whose backend failed is a backend fault, not a missing
     // measure.
     let failed = json!({"wpo": "typed_spin_terminates", "name": "Termination-condition", "status": "FAILED", "normalized_status": "failed"});
