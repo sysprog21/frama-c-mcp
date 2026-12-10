@@ -1440,8 +1440,7 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
         frama_c_options.push(steps.to_string());
     }
     if let Some(prop) = &params.prop {
-        frama_c_options.push("-wp-prop".to_string());
-        frama_c_options.push(prop.clone());
+        frama_c_options.push(format!("-wp-prop={prop}"));
     }
     let mut config = json!({
         "scope": scope,
@@ -3638,6 +3637,64 @@ impl FramaCMcpServer {
         Ok(())
     }
 
+    /// Prove a sandbox's targets and read back the goals the run is entitled
+    /// to report.
+    ///
+    /// The selection is the one the main path makes, so a prop narrows what is
+    /// proved here too: handing startProofs the declarations asks for every
+    /// goal of the function, whatever the filter says. The sandbox's goal table
+    /// is cumulative as well, so the goals are trimmed to the targets, or a
+    /// second run on another function would report the first one's.
+    async fn prove_sandbox_selection(
+        &self,
+        client: &FramaCClient,
+        params: &RunWpParams,
+        target_names: &[String],
+        decl_markers: &[String],
+        defined: &[String],
+    ) -> Result<(Vec<serde_json::Value>, serde_json::Value, Vec<serde_json::Value>), McpError> {
+        let prop_selection = match params.prop.as_deref() {
+            Some(prop) => {
+                let infos = target_names
+                    .iter()
+                    .zip(decl_markers)
+                    .map(|(name, declaration)| crate::state::FunctionInfo {
+                        name: name.clone(),
+                        marker: String::new(),
+                        declaration: declaration.clone(),
+                        signature: String::new(),
+                        file: String::new(),
+                        line: 0,
+                        defined: defined.contains(name),
+                    })
+                    .collect::<Vec<_>>();
+                let selected = self.select_prop_markers(client, &infos, prop).await?;
+                Some((infos, selected))
+            }
+            None => None,
+        };
+        let markers = prop_selection
+            .as_ref()
+            .map_or(decl_markers, |(_, selected)| selected.as_slice());
+        let protocol_diagnostics = start_wp_proofs(client, Some(markers)).await?;
+        let tasks = drain_wp_tasks(client, WP_DRAIN_BUDGET).await?;
+        let mut wp_goals = crate::mcp::server::analysis::fetch_wp_goals(client).await?;
+        let mut settled = None;
+        if let (Some(prop), Some((infos, selected))) = (params.prop.as_deref(), prop_selection) {
+            let (selection, goals) = self
+                .settle_prop_selection(client, &infos, prop, selected, wp_goals)
+                .await?;
+            wp_goals = goals;
+            settled = Some(selection);
+        }
+        crate::mcp::server::analysis::GoalScope {
+            functions: Some(target_names),
+            properties: settled.as_deref(),
+        }
+        .trim(&mut wp_goals);
+        Ok((protocol_diagnostics, tasks, wp_goals))
+    }
+
     /// Push run_wp's prover, timeout, and memory-model settings onto one
     /// Frama-C instance. The model goes through ast-utils because the built-in
     /// server has no setter for it.
@@ -4072,11 +4129,11 @@ impl FramaCMcpServer {
         // Read before any proof is scheduled: after the drain the average is
         // largely this run's own provers. See host_load_per_cpu.
         let host_load = crate::mcp::server::wpclass::host_load();
-        let protocol_diagnostics = start_wp_proofs(&client, Some(&decl_markers)).await?;
 
-        let tasks = drain_wp_tasks(&client, WP_DRAIN_BUDGET).await?;
+        let (protocol_diagnostics, tasks, wp_goals) = self
+            .prove_sandbox_selection(&client, params, &target_names, &decl_markers, &probe_functions)
+            .await?;
         let report_function = (names.len() == 1).then(|| target_names[0].as_str());
-        let wp_goals = crate::mcp::server::analysis::fetch_wp_goals(&client).await?;
         let proofread_report = proofread_report_from_wp_goals(&wp_goals, report_function);
         let (source_files, sandbox_rte) = {
             let sandboxes = self.sandboxes.read().await;

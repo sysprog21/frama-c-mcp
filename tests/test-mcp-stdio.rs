@@ -1253,7 +1253,11 @@ async fn run_wp_prop_narrows_the_proved_goals() {
 
     let all = receipt_goals(&run(None).await.unwrap());
     let two = receipt_goals(&run(Some("two")).await.unwrap());
-    let without_one = receipt_goals(&run(Some("-one")).await.unwrap());
+    let excluded = run(Some("-one")).await.unwrap();
+    let without_one = receipt_goals(&excluded);
+    assert!(excluded["frama_c_options"].as_array().is_some_and(|args| {
+        args.iter().any(|arg| arg == "-wp-prop=-one")
+    }), "{excluded:?}");
 
     assert!(all.len() > 3, "the unfiltered run proved too little to compare: {all:?}");
     assert_eq!(two.len(), 1, "prop two: {two:?}");
@@ -1282,6 +1286,183 @@ async fn run_wp_prop_narrows_the_proved_goals() {
         format!("{refused:?}").contains("selects no property"),
         "a filter that selects nothing must be refused: {refused:?}"
     );
+    let _ = client.cancel().await;
+}
+
+/// A narrowed socket run selects the same obligations in a fresh session as
+/// after an unfiltered run.
+///
+/// The selection is read off the kernel property table before proofs are
+/// scheduled. Call-site preconditions and exit conditions are registered there
+/// lazily, so a fresh session had nothing to name and dropped them; the same
+/// filter after an unfiltered run found them already registered. Compared as
+/// sets of stable goal ids, because a count that agrees can hide which
+/// obligations were generated.
+#[tokio::test]
+async fn a_narrowed_socket_run_selects_the_same_obligations_in_a_fresh_session() {
+    let fixture = workspace_path("tests/fixtures/prop-exclude-scope.c");
+    let goal_ids = |result: &Value| -> std::collections::BTreeSet<String> {
+        result["proof_receipt"]["goals"]
+            .as_array()
+            .map(|goals| {
+                goals
+                    .iter()
+                    .filter_map(|goal| goal["stable_goal_id"].as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let session = |unfiltered_first: bool| {
+        let fixture = fixture.clone();
+        async move {
+            let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+            call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()], "rte": true}))
+                .await
+                .unwrap();
+            let run = |prop: Option<&str>| {
+                let mut args = json!({"functions": ["pop"], "timeout": 5, "cache": "None"});
+                if let Some(prop) = prop {
+                    args["prop"] = json!(prop);
+                }
+                call_tool_json(&client, "run_wp", args)
+            };
+            let unfiltered = if unfiltered_first { Some(goal_ids(&run(None).await.unwrap())) } else { None };
+            let narrowed = goal_ids(&run(Some("-@terminates")).await.unwrap());
+            let _ = client.cancel().await;
+            (unfiltered, narrowed)
+        }
+    };
+
+    let (full, after_unfiltered) = session(true).await;
+    let (_, fresh) = session(false).await;
+    let full = full.unwrap();
+    assert_eq!(
+        after_unfiltered.len() + 1,
+        full.len(),
+        "the filter should drop exactly the termination goal: {after_unfiltered:?} of {full:?}"
+    );
+    assert!(after_unfiltered.is_subset(&full), "{after_unfiltered:?} of {full:?}");
+    assert_eq!(
+        fresh, after_unfiltered,
+        "a fresh session selected different obligations than one after an unfiltered run"
+    );
+}
+
+/// A filtered run leaves nothing behind for the next run in the session.
+///
+/// WP's property filter is process state on a long-lived Frama-C. It is set
+/// only when a call names one, so a later call that names none would inherit
+/// it unless it is cleared.
+#[tokio::test]
+async fn an_unfiltered_run_after_a_filtered_one_matches_a_fresh_unfiltered_run() {
+    let fixture = workspace_path("tests/fixtures/prop-named-asserts.c");
+    let goal_ids = |result: &Value| -> std::collections::BTreeSet<String> {
+        result["proof_receipt"]["goals"]
+            .as_array()
+            .map(|goals| goals.iter().filter_map(|g| g["stable_goal_id"].as_str()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let session = |filtered_first: bool| {
+        let fixture = fixture.clone();
+        async move {
+            let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+            call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()], "rte": true}))
+                .await
+                .unwrap();
+            if filtered_first {
+                call_tool_json(&client, "run_wp", json!({"functions": ["f"], "timeout": 3, "prop": "two"}))
+                    .await
+                    .unwrap();
+            }
+            let run = call_tool_json(&client, "run_wp", json!({"functions": ["f"], "timeout": 3, "cache": "None"}))
+                .await
+                .unwrap();
+            let _ = client.cancel().await;
+            (goal_ids(&run), run["effective_wp_config"]["prop"].clone())
+        }
+    };
+    let (after, after_prop) = session(true).await;
+    let (fresh, fresh_prop) = session(false).await;
+    assert_eq!(after, fresh, "a filtered run changed what the next unfiltered run proved");
+    assert_eq!(after_prop, fresh_prop, "the effective filter was inherited: {after_prop:?} against {fresh_prop:?}");
+}
+
+/// A run reports its own targets' goals, not those of an earlier run.
+///
+/// WP's goal table is cumulative on the long-lived Frama-C, and the run reads
+/// it back whole.
+#[tokio::test]
+async fn a_run_reports_only_its_own_targets_goals() {
+    let fixture = workspace_path("tests/fixtures/prop-exclude-scope.c");
+    let goal_ids = |result: &Value| -> std::collections::BTreeSet<String> {
+        result["proof_receipt"]["goals"]
+            .as_array()
+            .map(|goals| goals.iter().filter_map(|g| g["stable_goal_id"].as_str()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let session = |first: Option<&'static str>| {
+        let fixture = fixture.clone();
+        async move {
+            let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+            call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()], "rte": true}))
+                .await
+                .unwrap();
+            if let Some(first) = first {
+                call_tool_json(&client, "run_wp", json!({"functions": [first], "timeout": 5}))
+                    .await
+                    .unwrap();
+            }
+            let run = call_tool_json(&client, "run_wp", json!({"functions": ["pop_one"], "timeout": 5, "cache": "None"}))
+                .await
+                .unwrap();
+            let _ = client.cancel().await;
+            goal_ids(&run)
+        }
+    };
+    let after = session(Some("pop")).await;
+    let fresh = session(None).await;
+    assert_eq!(after, fresh, "the run reported goals of an earlier run's target");
+}
+
+/// A sandbox run proves the properties its prop selects and no others.
+///
+/// The sandbox socket path stored the filter and reported it as effective, but
+/// started proofs on the function declarations, which request every goal, and
+/// read the whole table back.
+#[tokio::test]
+async fn a_sandbox_run_honours_prop() {
+    let fixture = workspace_path("tests/fixtures/prop-named-asserts.c");
+    let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+    call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()], "rte": true}))
+        .await
+        .unwrap();
+    let created = call_tool_json(&client, "create_sandbox", json!({"function": "f", "experiment_id": "propbox"}))
+        .await
+        .unwrap();
+    let sandbox = created["sandbox_name"].as_str().expect("sandbox name").to_string();
+    let goals = |result: &Value| -> Vec<String> {
+        result["proof_receipt"]["goals"]
+            .as_array()
+            .map(|goals| goals.iter().filter_map(|g| g["stable_goal_id"].as_str()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let run = |prop: Option<&str>| {
+        let mut args = json!({"functions": [&sandbox], "timeout": 3});
+        if let Some(prop) = prop {
+            args["prop"] = json!(prop);
+        }
+        call_tool_json(&client, "run_wp", args)
+    };
+    let all = goals(&run(None).await.unwrap());
+    let two = goals(&run(Some("two")).await.unwrap());
+    let without_one = goals(&run(Some("-one")).await.unwrap());
+    assert!(all.len() > 3, "the unfiltered run proved too little to compare: {all:?}");
+    assert_eq!(two.len(), 1, "prop two: {two:?}");
+    assert!(all.contains(&two[0]), "{two:?} against {all:?}");
+    assert_eq!(without_one.len(), all.len() - 1, "prop -one: {without_one:?} against {all:?}");
+    let refused = raw_call(&client, "run_wp", json!({"functions": [&sandbox], "prop": "no_such_name"})).await;
+    assert!(format!("{refused:?}").contains("selects no property"), "{refused:?}");
     let _ = client.cancel().await;
 }
 
@@ -1730,6 +1911,33 @@ async fn check_reports_isolated_batch_counts_without_socket_goal_rows() {
         assert!(error.contains("has no per-goal results"), "{error}");
         let _ = client.cancel().await;
     }
+}
+
+#[tokio::test]
+async fn isolated_wp_accepts_a_negative_property_selector() {
+    let file = workspace_path("tests/fixtures/prop-named-asserts.c");
+    let client = spawn_mcp_client(file.to_str().unwrap()).await;
+    let run = |prop: Option<&str>| {
+        call_tool_json(&client, "run_wp", json!({
+            "functions": ["f"],
+            "provers": ["qed"],
+            "timeout": 3,
+            "prop": prop,
+        }))
+    };
+
+    let unfiltered = run(None).await.unwrap();
+    let total = unfiltered["wp_attempts"][0]["total_goals"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("missing unfiltered goal count: {unfiltered:?}"));
+    assert!(total > 1, "{unfiltered:?}");
+    for prop in ["-one", "-@terminates"] {
+        let result = run(Some(prop)).await.unwrap();
+        let attempt = &result["wp_attempts"][0];
+        assert_eq!(attempt["success"], true, "{result:?}");
+        assert_eq!(attempt["total_goals"], total - 1, "{prop}: {attempt:?}");
+    }
+    let _ = client.cancel().await;
 }
 
 #[tokio::test]

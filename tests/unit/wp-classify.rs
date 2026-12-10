@@ -3357,7 +3357,9 @@ async fn a_smoke_probe_does_not_forward_the_property_filter() {
     assert!(
         probe["command"]
             .as_array()
-            .is_some_and(|args| args.iter().all(|arg| arg != "-wp-prop")),
+            .is_some_and(|args| args.iter().all(|arg| {
+                arg.as_str().is_some_and(|arg| arg != "-wp-prop" && !arg.starts_with("-wp-prop="))
+            })),
         "the probe forwarded a property filter, which removes every smoke goal: {probe:?}"
     );
 

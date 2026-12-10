@@ -965,6 +965,39 @@ pub fn retain_selected_goals(goals: &mut Vec<serde_json::Value>, selection: &[St
     });
 }
 
+/// Keep only the goals of the named functions.
+///
+/// WP's goal table is cumulative on a long-lived Frama-C and a run reads it
+/// back whole, so a run on one function reported the goals of every function
+/// an earlier run had proved. A goal carries the function it belongs to in
+/// "fct"; one without it belongs to no named function and is not this run's.
+pub fn retain_goals_of_functions(goals: &mut Vec<serde_json::Value>, functions: &[String]) {
+    goals.retain(|goal| {
+        goal.get("fct")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| functions.iter().any(|function| function == name))
+    });
+}
+
+/// What a run's goals are trimmed to before they are reported: the functions
+/// the call named, when it named any, and the properties its filter selected.
+#[derive(Clone, Copy)]
+pub struct GoalScope<'a> {
+    pub functions: Option<&'a [String]>,
+    pub properties: Option<&'a [String]>,
+}
+
+impl GoalScope<'_> {
+    pub fn trim(&self, goals: &mut Vec<serde_json::Value>) {
+        if let Some(functions) = self.functions {
+            retain_goals_of_functions(goals, functions);
+        }
+        if let Some(selection) = self.properties {
+            retain_selected_goals(goals, selection);
+        }
+    }
+}
+
 /// The keys of the property rows a WP prop filter selects; see
 /// select_prop_markers for the syntax.
 pub fn select_prop_rows(rows: &[&serde_json::Value], prop: &str) -> Vec<String> {
@@ -4521,6 +4554,15 @@ impl FramaCMcpServer {
             .collect::<Vec<_>>();
         let report_function = (function_names.len() == 1).then(|| function_names[0].as_str());
         let wp_goals = fetch_wp_goals(&client).await?;
+        let (prop_selection, wp_goals) = match (params.prop.as_deref(), prop_selection) {
+            (Some(prop), Some(before)) => {
+                let (selection, goals) = self
+                    .settle_prop_selection(&client, &targets, prop, before, wp_goals)
+                    .await?;
+                (Some(selection), goals)
+            }
+            (_, other) => (other, wp_goals),
+        };
 
         // Everything downstream reads the retried goals, so a goal that flipped
         // is valid in the receipt and in the proofread report too, not only in
@@ -4531,7 +4573,10 @@ impl FramaCMcpServer {
                 &params,
                 requested_provers.as_ref(),
                 decl_markers.as_deref(),
-                prop_selection.as_deref(),
+                GoalScope {
+                    functions: params.functions.is_some().then_some(function_names.as_slice()),
+                    properties: prop_selection.as_deref(),
+                },
                 wp_goals,
             )
             .await?;
@@ -4675,18 +4720,14 @@ impl FramaCMcpServer {
         params: &RunWpParams,
         provers: Option<&Vec<String>>,
         decl_markers: Option<&[String]>,
-        prop_selection: Option<&[String]>,
+        scope: GoalScope<'_>,
         mut goals: Vec<serde_json::Value>,
     ) -> Result<(Vec<serde_json::Value>, serde_json::Value), McpError> {
         // Every exit below returns goals this narrowed, including the retried
         // set: prove_and_fetch re-reads the whole goal table rather than the
         // list handed in, so a prop run with retry_unproved reported the goals
         // of the properties prop excluded.
-        let narrow = |goals: &mut Vec<serde_json::Value>| {
-            if let Some(selection) = prop_selection {
-                retain_selected_goals(goals, selection);
-            }
-        };
+        let narrow = |goals: &mut Vec<serde_json::Value>| scope.trim(goals);
         narrow(&mut goals);
         if params.retry_unproved != Some(true) {
             return Ok((goals, serde_json::Value::Null));
@@ -4769,7 +4810,7 @@ impl FramaCMcpServer {
     /// A selection that matches nothing is refused with what was available,
     /// because proving nothing and reporting it as the run is the silent
     /// answer this replaces.
-    async fn select_prop_markers(
+    pub(super) async fn select_prop_markers(
         &self,
         client: &FramaCClient,
         targets: &[crate::state::FunctionInfo],
@@ -4812,6 +4853,56 @@ impl FramaCMcpServer {
             ));
         }
         Ok(selected)
+    }
+
+    /// The selection again, over the properties that exist once the proofs ran,
+    /// and the proofs of the ones that gained no goal.
+    ///
+    /// Call-site preconditions and exit conditions are registered by Frama-C
+    /// while WP generates their goals, so the selection read before scheduling
+    /// cannot name them. Two things followed. A goal WP generated anyway was
+    /// trimmed out of a fresh session's result, because its property was not in
+    /// the selection. And a property that nothing generated a goal for was never
+    /// scheduled, because only the selected markers are handed to startProofs;
+    /// a session that had already run unfiltered found both registered and
+    /// reported both. So the selection is read again, a marker that has no goal
+    /// yet is scheduled, and that repeats while new properties keep appearing,
+    /// to a small bound. The earlier selection stays in the answer: widening
+    /// must not lose a property that was selected.
+    pub(super) async fn settle_prop_selection(
+        &self,
+        client: &FramaCClient,
+        targets: &[crate::state::FunctionInfo],
+        prop: &str,
+        before: Vec<String>,
+        mut goals: Vec<serde_json::Value>,
+    ) -> Result<(Vec<String>, Vec<serde_json::Value>), McpError> {
+        const ROUNDS: usize = 3;
+        let scopes: BTreeSet<&str> = targets.iter().map(|info| info.declaration.as_str()).collect();
+        let mut selection = before;
+        for _ in 0..ROUNDS {
+            let properties = fetch_properties(client).await?;
+            let in_scope: Vec<&serde_json::Value> = properties
+                .iter()
+                .filter(|row| row["scope"].as_str().is_none_or(|scope| scopes.contains(scope)))
+                .collect();
+            let mut pending = Vec::new();
+            for key in select_prop_rows(&in_scope, prop) {
+                if selection.contains(&key) {
+                    continue;
+                }
+                let has_goal = goals.iter().any(|goal| goal["property"].as_str() == Some(key.as_str()));
+                selection.push(key.clone());
+                if !has_goal {
+                    pending.push(key);
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            goals = self.prove_and_fetch(client, Some(&pending)).await?;
+        }
+        Ok((selection, goals))
     }
 
     /// Schedule proofs and read back what they produced. The tasks are drained

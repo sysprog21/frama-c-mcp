@@ -724,7 +724,7 @@ fn isolated_attempt_command(attempt: IsolatedAttempt<'_>) -> tokio::process::Com
         cmd.arg("-wp-steps").arg(steps.to_string());
     }
     if let Some(prop) = &params.prop {
-        cmd.arg("-wp-prop").arg(prop);
+        cmd.arg(format!("-wp-prop={prop}"));
     }
 
     // This path bypasses apply_wp_config entirely, so the cache mode has to be
@@ -1389,7 +1389,7 @@ pub async fn run_wp_memory_model_probe(
         args.extend(["-wp-fct".to_string(), function.clone()]);
     }
     if let Some(prop) = prop {
-        args.extend(["-wp-prop".to_string(), prop.to_string()]);
+        args.push(format!("-wp-prop={prop}"));
     }
 
     let mut cmd = tokio::process::Command::new(frama_c_path);
