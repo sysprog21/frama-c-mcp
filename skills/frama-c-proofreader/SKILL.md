@@ -38,7 +38,13 @@ run_wp {functions: [function]}
 
 Use `run_e_acsl` only as runtime evidence for concrete executions. If it is unavailable or fails to compile instrumentation, report that runtime checking was unavailable.
 
-Read `references/mcp-workflow.md` for the full MCP call order, `references/wp-output.md` when interpreting WP goals, and `references/e-acsl-output.md` before making runtime-check claims.
+Read the [MCP workflow](references/mcp-workflow.md) for the full call order,
+[WP output](references/wp-output.md) when interpreting goals, and
+[E-ACSL output](references/e-acsl-output.md) before making runtime-check
+claims. Run the [example verifier](scripts/verify.sh) to check the bundled
+abs-int examples with the installed toolchain. It fails when it verified
+nothing, so run it with VERIFY_ALLOW_SKIP=1 only where the toolchain is
+deliberately absent.
 
 ## Reporting
 

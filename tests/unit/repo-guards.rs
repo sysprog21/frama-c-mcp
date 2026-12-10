@@ -2251,6 +2251,45 @@ fn documented_tool_calls_name_registered_tools() {
     assert!(unknown.is_empty(), "documents call tools the router does not register:\n{}", unknown.join("\n"));
 }
 
+/// The artifact check validates Markdown link targets. This guard checks
+/// the shipped skill's name, description and example entry point offline.
+#[test]
+fn proofreader_skill_has_frontmatter_and_example_verifier() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skill = root.join("skills/frama-c-proofreader");
+    let markdown = std::fs::read_to_string(skill.join("SKILL.md")).expect("proofreader SKILL.md");
+    let mut lines = markdown.lines();
+    assert_eq!(lines.next(), Some("---"), "missing opening frontmatter delimiter");
+    let end = lines
+        .clone()
+        .position(|line| line == "---")
+        .expect("missing closing frontmatter delimiter");
+    let frontmatter = lines.take(end).collect::<Vec<_>>();
+    let name = frontmatter.iter().find_map(|line| line.strip_prefix("name:"));
+    assert_eq!(name.map(str::trim), skill.file_name().and_then(|name| name.to_str()));
+
+    let (offset, description) = frontmatter.iter().enumerate()
+        .find_map(|(index, line)| line.strip_prefix("description:").map(|value| (index, value.trim())))
+        .expect("frontmatter description");
+    let length = if description.starts_with(['|', '>']) {
+        frontmatter[offset + 1..].iter()
+            .take_while(|line| line.trim().is_empty() || line.starts_with(' '))
+            .map(|line| line.trim().chars().count())
+            .sum()
+    } else {
+        description.chars().count()
+    };
+    assert!((1..=1024).contains(&length), "invalid description length");
+    assert!(skill.join("agents/openai.yaml").is_file());
+    let verifier = skill.join("scripts/verify.sh");
+    assert!(verifier.is_file(), "missing {}", verifier.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(verifier.metadata().expect("verifier metadata").permissions().mode() & 0o111, 0);
+    }
+}
+
 /// The shipped skill's worked example is the measured fixture, byte for byte.
 ///
 /// skills/frama-c-proofreader/examples/abs-int quotes goal counts for its two

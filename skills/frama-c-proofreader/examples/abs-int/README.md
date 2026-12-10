@@ -20,4 +20,4 @@ measures on every CI run, and a unit test keeps the copies identical.
 
 E-ACSL confirms the buggy case at run time: `e-acsl-gcc -c abs-buggy.c`, then
 `./a.out.e-acsl` reports `Postcondition failed` with `\old(x): -2147483648`.
-See `../../references/e-acsl-output.md`.
+See [E-ACSL output](../../references/e-acsl-output.md).
