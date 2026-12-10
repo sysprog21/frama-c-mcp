@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde_json::json;
 
 use crate::state::sha256_hex;
@@ -2108,12 +2110,31 @@ pub fn wp_memory_model_hypotheses_in_text(text: &str) -> Vec<serde_json::Value> 
     })])
 }
 
+/// Call-site property prefixes from the names WP assigned to its own
+/// generated behaviors. A user behavior can occupy the default name, in
+/// which case WP prints a different name, such as wp_typed_nocast_0.
+pub(crate) fn memory_model_call_properties(text: &str) -> HashMap<String, String> {
+    hypothesis_blocks(text, MEMORY_MODEL_HYPOTHESIS_MARKER)
+        .into_iter()
+        .filter_map(|(function, block)| {
+            let (_, after) = block.split_once("behavior ")?;
+            let (behavior, _) = after.split_once(':')?;
+            let behavior = behavior.trim();
+            if behavior.is_empty() || !behavior.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return None;
+            }
+            Some((format!("{function}_{behavior}_requires"), function))
+        })
+        .collect()
+}
+
+const MEMORY_MODEL_HYPOTHESIS_MARKER: &str = "Memory model hypotheses for function";
+
 fn collect_memory_model_hypotheses(messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
     // The fixed prefix WP prints before the function name. Unlike the abort
     // wording, this is not a label drawn from a table of goal kinds: it is
     // emitted once per function, and the function's own name follows it in
     // quotes, so the match identifies a function rather than a class of goals.
-    const MARKER: &str = "Memory model hypotheses for function";
 
     let mut found: Vec<serde_json::Value> = Vec::new();
     let mut unparsed = 0usize;
@@ -2133,7 +2154,7 @@ fn collect_memory_model_hypotheses(messages: &[serde_json::Value]) -> Vec<serde_
             .unwrap_or_default();
         let by_category =
             message.get("category").and_then(|value| value.as_str()) == Some("hypothesis");
-        let blocks = hypothesis_blocks(text, MARKER);
+        let blocks = hypothesis_blocks(text, MEMORY_MODEL_HYPOTHESIS_MARKER);
         if !by_category && blocks.is_empty() {
             continue;
         }

@@ -3829,6 +3829,7 @@ impl FramaCMcpServer {
             }
         }
         let requested_provers = effective_wp_provers(params)?;
+        refuse_memory_model_check_off_the_isolated_route(params)?;
 
         // The plural `provers` argument is what selects the isolated CLI retry
         // path; a singular `prover` and the environment defaults configure the
@@ -5173,7 +5174,8 @@ pub mod eacsl;
 pub mod wpcli;
 use wpcli::{
     run_why3_dump, run_wp_counter_examples, run_wp_memory_model_probe, run_wp_print,
-    run_wp_smoke_probe, IsolatedWpRetry, SmokeProbeRequest,
+    run_wp_smoke_probe, refuse_memory_model_check_off_the_isolated_route, IsolatedWpRetry,
+    SmokeProbeRequest,
 };
 use eacsl::run_e_acsl_counterexample;
 

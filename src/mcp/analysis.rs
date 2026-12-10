@@ -3277,6 +3277,7 @@ impl FramaCMcpServer {
                     model: params.model,
                     prop: params.prop,
                     smoke: None,
+                    check_memory_model: None,
                     smoke_probe: requested_smoke,
                     cache: None,
                     cancel: None,
@@ -4283,6 +4284,7 @@ impl FramaCMcpServer {
         // Check project lock for main instance WP
         self.refuse_run_wp_while_project_locked().await?;
         let requested_provers = effective_wp_provers(&params)?;
+        refuse_memory_model_check_off_the_isolated_route(&params)?;
 
         // The guard stays here, where a reader of run_wp can see that this is a
         // whole alternative answer rather than a step.

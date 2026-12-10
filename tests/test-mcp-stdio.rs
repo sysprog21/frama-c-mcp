@@ -13422,3 +13422,219 @@ async fn summary_receipt_drops_goals_and_full_keeps_them() {
     assert!(!kept.is_empty());
     assert!(full["proof_receipt"].get("goals_trimmed").is_none());
 }
+
+/// run_wp through its isolated retry, asking for WP's experimental
+/// memory-model check, with the proof run's real per-goal evidence read back.
+async fn memory_model_check_run(fixture: &str, functions: Value, check: bool) -> Value {
+    let c_file = workspace_path(fixture);
+    let c_file = c_file.to_str().expect("fixture path is utf-8");
+    let client = spawn_mcp_client(c_file).await;
+    let mut args = json!({
+        "provers": ["alt-ergo"],
+        "timeout": 10,
+        "cache": "None",
+    });
+    if !functions.is_null() {
+        args["functions"] = functions;
+    }
+    if check {
+        args["check_memory_model"] = json!(true);
+    }
+    let result = call_tool_json(&client, "run_wp", args).await.unwrap();
+    let _ = client.cancel().await;
+    result
+}
+
+/// -wp-fct caller with the flag: WP adds the call-site obligation for the
+/// hypothesis, it cannot be proved because caller passes &g, and the run says
+/// so per goal. Measured 6 of 7 on Frama-C 32.1 and 33.0.
+#[tokio::test]
+async fn the_memory_model_check_surfaces_an_unproved_call_site_obligation() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-hypothesis.c",
+        json!(["caller"]),
+        true,
+    )
+    .await;
+
+    let attempt = &run["wp_attempts"][0];
+    assert_eq!(attempt["proved_goals"], json!(6), "{run:?}");
+    assert_eq!(attempt["total_goals"], json!(7), "{run:?}");
+
+    let check = &attempt["memory_model_check"];
+    assert_eq!(check["report_available"], json!(true), "{run:?}");
+    assert_eq!(check["obligations_proved"], json!(0), "{run:?}");
+    assert_eq!(check["obligations_unproved"], json!(1), "{run:?}");
+    assert_eq!(check["all_attributed_goals_proved"], json!(false), "{run:?}");
+    let obligation = &check["obligations"][0];
+    assert_eq!(obligation["caller"], json!("caller"), "{run:?}");
+    assert_eq!(obligation["callee"], json!("two"), "{run:?}");
+    assert_eq!(obligation["proved"], json!(false), "{run:?}");
+    assert_ne!(obligation["verdict"], json!("valid"), "{run:?}");
+
+    // The receipt binds the effective setting and per-attempt evidence.
+    assert_eq!(
+        run["effective_wp_config"]["check_memory_model"]["effective"],
+        json!(true),
+        "{run:?}"
+    );
+    assert_eq!(check["complete"], json!(true), "{run:?}");
+    assert_eq!(
+        run["proof_receipt"]["reported"]["wp_attempts"][0]["memory_model_check"]["obligations_unproved"],
+        json!(1),
+        "{run:?}"
+    );
+    assert!(run.get("memory_model_check").is_none(), "{run:?}");
+    assert_eq!(
+        run["proof_receipt"]["wp"]["check_memory_model"]["effective"],
+        json!(true),
+        "{run:?}"
+    );
+}
+
+/// -wp-fct two with the flag: nothing in scope calls two, so no obligation
+/// exists, 6 of 6 proves, and the hypothesis is still reported assumed. The
+/// request for the check must not turn into a claim that it was checked.
+#[tokio::test]
+async fn the_memory_model_check_never_marks_an_unchecked_hypothesis_checked() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-hypothesis.c",
+        json!(["two"]),
+        true,
+    )
+    .await;
+
+    let attempt = &run["wp_attempts"][0];
+    assert_eq!(attempt["proved_goals"], json!(6), "{run:?}");
+    assert_eq!(attempt["total_goals"], json!(6), "{run:?}");
+
+    let check = &attempt["memory_model_check"];
+    assert_eq!(check["report_available"], json!(true), "{run:?}");
+    assert_eq!(check["obligations"], json!([]), "{run:?}");
+    assert_eq!(check["all_attributed_goals_proved"], json!(false), "{run:?}");
+
+    // The warning's hypothesis is still read and still reported.
+    assert_eq!(run["memory_model_probe"]["ran"], json!(true), "{run:?}");
+    assert_eq!(
+        run["memory_model_probe"]["hypotheses"][0]["function"],
+        json!("two"),
+        "{run:?}"
+    );
+}
+
+/// The separated control: main passes a distinct local, so the obligation
+/// proves 8 of 8, while the entry hypothesis for two is still printed.
+#[tokio::test]
+async fn a_separated_caller_proves_its_obligation_and_the_hypothesis_remains() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-separated-control.c",
+        json!(["main"]),
+        true,
+    )
+    .await;
+
+    let attempt = &run["wp_attempts"][0];
+    assert_eq!(attempt["proved_goals"], json!(8), "{run:?}");
+    assert_eq!(attempt["total_goals"], json!(8), "{run:?}");
+
+    let check = &attempt["memory_model_check"];
+    assert_eq!(check["obligations_proved"], json!(1), "{run:?}");
+    assert_eq!(check["obligations_unproved"], json!(0), "{run:?}");
+    assert_eq!(check["all_attributed_goals_proved"], json!(true), "{run:?}");
+    assert_eq!(check["obligations"][0]["callee"], json!("two"), "{run:?}");
+    assert_eq!(check["obligations"][0]["property"], json!("two_wp_typed_nocast_requires"), "{run:?}");
+    assert_eq!(check["scope"]["functions"], json!(["main"]), "{run:?}");
+    assert!(check.get("by_callee").is_none(), "{run:?}");
+    assert!(
+        check["remaining_assumed"].as_str().is_some_and(|t| t.contains("stays assumed")),
+        "{run:?}"
+    );
+    assert_eq!(
+        run["memory_model_probe"]["hypotheses"][0]["function"],
+        json!("two"),
+        "{run:?}"
+    );
+}
+
+/// Without the flag the retry carries neither the setting nor the evidence, so
+/// existing receipts keep their shape.
+#[tokio::test]
+async fn an_ordinary_isolated_retry_has_no_memory_model_check() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-hypothesis.c",
+        json!(["two"]),
+        false,
+    )
+    .await;
+    assert!(run.get("memory_model_check").is_none(), "{run:?}");
+    assert!(run["effective_wp_config"].get("check_memory_model").is_none(), "{run:?}");
+    assert!(run["wp_attempts"][0].get("memory_model_check").is_none(), "{run:?}");
+    assert_eq!(run["wp_attempts"][0]["proved_goals"], json!(6), "{run:?}");
+}
+
+/// The socket route cannot take the flag, and refuses it rather than running
+/// an unchecked proof the caller would read as a checked one.
+#[tokio::test]
+async fn the_memory_model_check_is_refused_off_the_isolated_route() {
+    let c_file = workspace_path("tests/fixtures/memory-model-hypothesis.c");
+    let c_file = c_file.to_str().expect("fixture path is utf-8");
+    let client = spawn_mcp_client(c_file).await;
+    let refused = call_tool_json(
+        &client,
+        "run_wp",
+        json!({"functions": ["caller"], "check_memory_model": true}),
+    )
+    .await;
+    let _ = client.cancel().await;
+    let error = refused.expect_err("the socket route must refuse the flag");
+    assert!(error.contains("check_memory_model"), "{error}");
+}
+
+/// A user-written lookalike clause has the model's property id, and with no
+/// hypothesis warning for its callee it must not count as a checked assumption.
+#[tokio::test]
+async fn a_user_written_lookalike_is_not_a_checked_model_assumption() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-lookalike.c",
+        json!(["caller"]),
+        true,
+    )
+    .await;
+    let check = &run["wp_attempts"][0]["memory_model_check"];
+    assert_eq!(check["obligations_total"], json!(0), "{run:?}");
+    assert_eq!(check["unattributed_goals"]["total"], json!(1), "{run:?}");
+    assert_eq!(check["all_attributed_goals_proved"], json!(false), "{run:?}");
+}
+
+#[tokio::test]
+async fn the_memory_model_check_matches_renamed_behaviors_and_numbered_clauses() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-lookalike.c",
+        json!(["caller_with_collision"]),
+        true,
+    ).await;
+    let check = &run["wp_attempts"][0]["memory_model_check"];
+    assert_eq!(check["unattributed_goals"]["total"], 1, "{check:?}");
+    assert_eq!(check["obligations_total"], 2, "{check:?}");
+    assert_eq!(check["obligations_unproved"], 2, "{check:?}");
+    assert!(check["obligations"].as_array().unwrap().iter().all(|goal| {
+        goal["property"].as_str().is_some_and(|name| name.contains("_wp_typed_nocast_0_requires"))
+    }), "{check:?}");
+}
+
+/// A property filter would drop the obligations, so the opt-in refuses it.
+#[tokio::test]
+async fn the_memory_model_check_is_refused_with_a_prop_filter() {
+    let c_file = workspace_path("tests/fixtures/memory-model-hypothesis.c");
+    let c_file = c_file.to_str().expect("fixture path is utf-8");
+    let client = spawn_mcp_client(c_file).await;
+    let refused = call_tool_json(
+        &client,
+        "run_wp",
+        json!({"provers": ["alt-ergo"], "prop": "@ensures", "check_memory_model": true}),
+    )
+    .await;
+    let _ = client.cancel().await;
+    let error = refused.expect_err("prop must be refused with the check");
+    assert!(error.contains("prop"), "{error}");
+}

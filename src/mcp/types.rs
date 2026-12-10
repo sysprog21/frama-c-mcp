@@ -393,6 +393,16 @@ pub struct RunWpParams {
     pub prop: Option<String>,
     /// Run WP smoke tests too, reporting any that WP could prove (vacuity).
     pub smoke: Option<bool>,
+    /// Experimental, opt-in: pass -wp-check-memory-model, which turns the
+    /// memory-model hypotheses into requires clauses checked at each call in
+    /// scope. Needs `provers` (only the isolated retry can honour it) and
+    /// refuses `prop`; otherwise the call is refused rather than ignoring it.
+    /// Each attempt reports its obligations' real status under
+    /// `memory_model_check`. A hypothesis is never reported as checked because
+    /// the flag was requested, and the entry hypothesis of every function
+    /// proved here, and every call site outside the scope, stays assumed.
+    #[serde(default, deserialize_with = "deserialize_bool_or_string")]
+    pub check_memory_model: Option<bool>,
 
     // Set by check's smoke parameter, never by a caller: it asks the main or
     // sandbox run for the smoke probe without taking the isolated route that

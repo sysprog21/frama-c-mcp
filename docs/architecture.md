@@ -283,3 +283,20 @@ failed. `distinct_asts` counts the same pairs.
 | `frama-c-mcp.check-variants.v1` | 2026-08-24 | First frozen. Does not change `frama-c-mcp.check.v2`, which is still what a call without `variants` returns |
 | `frama-c-mcp.check.v2` | 2026-08-12 | `want` selects the analyses, so `eva`, `eva_alarms`, `wp` and `wp_goals` are null for a second reason and two codes tell it from a failure. `run_eva` folded in and removed |
 | `frama-c-mcp.check.v1` | 2026-08-12 | First frozen. Thirteen `incomplete[]` codes. `detail` added to the reload-failure payload so both paths carry one field set |
+
+### Isolated memory-model obligations
+
+Set `check_memory_model: true` and plural `provers` on `run_wp` to pass
+`-wp-check-memory-model` to an isolated attempt. The option requires the
+batch path and a complete property selection, so the socket and `prop`
+are both refused.
+
+`wp_attempts[].memory_model_check` matches report properties to the exact
+callee and generated behavior named in the attempt's warning. Results
+include WP's verdict, up to 16 samples, and counts of proved, unproved,
+and unattributed goals. The receipt binds the flag and attempt evidence.
+A failed process or unreadable report leaves `complete: false`.
+
+A proved call-site goal applies to that call in the selected scope.
+Callee entry conditions and calls outside the selected scope still rely
+on the hypotheses reported in `memory_model_probe`.
