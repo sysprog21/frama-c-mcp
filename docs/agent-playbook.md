@@ -171,6 +171,19 @@ Stopping condition: `get_wp_goals {want: ["alarms"]}` has no relevant invalid/un
 
 Common failure branch: if dry-run reports failures, fix the proposed ACSL before injection. If WP remains non-valid, call `get_wp_goals {want: ["vc"], function}` and revise the annotation rather than reloading the project.
 
+Each non-proved VC in that reply carries a `triage` block beside `sequent`,
+`raw_vc_text`, `related_acsl_clause` and `source_location`. It names the failing
+clause (`kind`, ACSL `name` or null, `line`), repeats the goal's own normalized
+`status` unchanged, and gives a static `next` token. A clause without an ACSL
+name carries `locate` (`kind_and_line`, or `kind_and_goal_text` with no line):
+match it that way, not by name. `next` is `read_sequent`, or
+`read_wp_print_or_annotation` when `sequent_available` is false; it is never a
+tool call, so it cannot drop the `prop` scope of the request that produced it.
+Read the status as WP gave it: `unknown` is not a timeout and not a solver
+failure, and no status says what is wrong with the annotation. A fact the
+sequent seems to lack is a hypothesis to test by adding it and re-proving,
+never a diagnosis drawn from the solver status.
+
 After an edit, `get_wp_goals {function, since: "<proof_receipt.sha256>"}`
 answers what changed rather than what exists: `newly_proved`,
 `newly_unproved`, `status_changed`, `appeared`, `disappeared`,

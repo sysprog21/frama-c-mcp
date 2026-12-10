@@ -1528,7 +1528,7 @@ fn mark_cancelled_mid_run(tasks: &mut serde_json::Value) {
 /// reports it under. A VC with no matching goal still gets a prover result and
 /// a classification, so a caller reading one list is not left guessing which
 /// half is missing.
-fn enrich_vcs_with_goals(
+pub fn enrich_vcs_with_goals(
     vcs: &mut [serde_json::Value],
     function_marker: Option<&str>,
     function: &str,
@@ -1615,6 +1615,15 @@ fn enrich_vcs_with_goals(
                     obj.entry("failure_classification".to_string())
                         .or_insert(classification);
                 }
+            }
+        }
+
+        // Only where a failure_classification is owed, so a proved VC pays
+        // nothing for it.
+        if goal_needs_failure_classification(vc) {
+            let triage = vc_triage(vc);
+            if let Some(obj) = vc.as_object_mut() {
+                obj.entry("triage".to_string()).or_insert(triage);
             }
         }
     }

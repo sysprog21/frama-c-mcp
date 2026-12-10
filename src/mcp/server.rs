@@ -4685,7 +4685,7 @@ pub fn semantic_suggestions_for_vc(
     if statuses.iter().any(|status| status == "unknown") {
         suggestions.push(json!({
             "kind": "unknown_missing_hypothesis",
-            "message": "A prover returned Unknown: it gave up without deciding, which usually means a fact the goal needs is not among its hypotheses rather than that it needs more time. Compare the hypotheses with the conclusion and strengthen the requires, loop invariant or callee ensures that should supply the missing fact.",
+            "message": "A prover returned Unknown: it gave up without deciding. That is not a timeout and not a solver failure, and the status alone does not say why. Compare the hypotheses with the conclusion: a fact the goal needs but the hypotheses lack is a hypothesis to investigate (add it as a requires, loop invariant or callee ensures and re-prove), not a diagnosis the status has established.",
             "next_tool": "get_wp_goals",
         }));
     }

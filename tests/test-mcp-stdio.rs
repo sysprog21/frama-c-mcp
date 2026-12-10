@@ -3100,6 +3100,25 @@ fn assert_vc_details_shape(details: &Value) {
             );
         }
     }
+
+    // Every failing VC carries the triage block, and a proved one does not.
+    for vc in details["vcs"].as_array().into_iter().flatten() {
+        match vc.get("failure_classification") {
+            Some(_) => {
+                let triage = &vc["triage"];
+                assert!(triage["clause"]["kind"].as_str().is_some(), "{vc:?}");
+                // The status is the goal's own, not a second classification.
+                assert_eq!(
+                    triage["status"].as_str(),
+                    vc["normalized_status"].as_str().or(vc["status"].as_str()),
+                    "{vc:?}"
+                );
+                assert!(triage["sequent_available"].as_bool().is_some(), "{vc:?}");
+                assert!(triage["next"].as_str().is_some(), "{vc:?}");
+            }
+            None => assert!(vc.get("triage").is_none(), "{vc:?}"),
+        }
+    }
     assert!(vc["clause"]["kind"].as_str().is_some(), "{:?}", vc);
     assert!(
         vc["related_acsl_clause"]["kind"].as_str().is_some(),

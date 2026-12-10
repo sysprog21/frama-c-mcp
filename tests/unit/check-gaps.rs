@@ -1041,6 +1041,122 @@ fn sequent_renders_without_hypotheses() {
     assert!(sequent.contains("---"), "{sequent}");
 }
 
+/// One failing VC as getVcDetails shapes it, plus its goal, run through the
+/// same fold get_wp_goals applies. `names` is the clause's property_names:
+/// empty for a clause the source never named.
+fn enriched_vc(names: &[&str], status: &str, goal_formula: serde_json::Value) -> serde_json::Value {
+    let mut vcs = vec![json!({
+        "wpo_id": "wpo_1",
+        "goal": goal_formula,
+        "hypotheses": [{"kind": "type", "formula": "(is_sint32 x_0)"}],
+        "clause": {
+            "kind": "ensures",
+            "property_names": names,
+            "behavior": "default!",
+            "loc": {"line": 3}
+        },
+    })];
+    let mut goal = json!({
+        "wpo_id": "wpo_1",
+        "status": status,
+        "normalized_status": status,
+        "source_location": {"line": 3},
+    });
+
+    // As the caller leaves it: classified before the fold, which only copies.
+    if goal_needs_failure_classification(&goal) {
+        goal["failure_classification"] =
+            frama_c_mcp::mcp::server::wpclass::goal_classification_with_own_advice(
+                &goal,
+                Some("f"),
+            );
+    }
+    let goals = std::collections::HashMap::from([("wpo_1".to_string(), goal)]);
+    analysis::enrich_vcs_with_goals(&mut vcs, None, "f", &goals);
+    vcs.remove(0)
+}
+
+/// A named failing clause is reported by its ACSL name, an unnamed one by its
+/// kind and line, and an unknown is not read as a timeout. The sequent is
+/// there, so the next step is to read it, and what a missing fact is called is
+/// pinned: a hypothesis, never a diagnosis.
+#[test]
+fn triage_names_the_clause_and_reads_unknown_as_unknown() {
+    let named = enriched_vc(&["named_post"], "unknown", json!("x_0<y_0"));
+    let triage = &named["triage"];
+    assert_eq!(triage["clause"]["kind"], "ensures", "{named}");
+    assert_eq!(triage["clause"]["name"], "named_post", "{named}");
+    assert_eq!(triage["clause"]["line"], 3, "{named}");
+    assert!(
+        triage.get("locate").is_none(),
+        "a named clause needs no locator: {named}"
+    );
+    assert_eq!(triage["status"], "unknown", "{named}");
+    assert_eq!(triage["sequent_available"], true, "{named}");
+    assert_eq!(triage["next"], "read_sequent", "{named}");
+
+    // The fields detail mode already carried are untouched, and the
+    // classification is the existing one rather than a second opinion.
+    assert!(
+        named["sequent"].as_str().unwrap().contains("goal  x_0<y_0"),
+        "{named}"
+    );
+    assert_eq!(named["related_acsl_clause"]["kind"], "ensures", "{named}");
+    assert_eq!(named["source_location"]["line"], 3, "{named}");
+    assert_eq!(
+        named["failure_classification"]["category"], "prover_unknown",
+        "{named}"
+    );
+
+    let unnamed = enriched_vc(&[], "timeout", json!("x_0<y_0"));
+    let triage = &unnamed["triage"];
+    assert!(triage["clause"]["name"].is_null(), "{unnamed}");
+    assert_eq!(triage["locate"], "kind_and_line", "{unnamed}");
+    assert_eq!(triage["status"], "timeout", "{unnamed}");
+    assert_eq!(
+        unnamed["failure_classification"]["failure_kind"], "prover_timeout",
+        "{unnamed}"
+    );
+}
+
+/// Statuses other than timeout/unknown/failed are reported exactly as the goal
+/// carries them, not folded into unknown.
+#[test]
+fn triage_status_is_the_normalized_status_verbatim() {
+    for status in ["invalid", "cancelled", "vacuous_valid", "stepout"] {
+        let vc = enriched_vc(&["named_post"], status, json!("x_0<y_0"));
+        assert_eq!(vc["triage"]["status"], status, "{vc}");
+    }
+}
+
+/// With no goal formula there is no sequent to read, so `next` points at the
+/// printed VC or the annotation, and a failure keeps its own status.
+#[test]
+fn triage_gives_a_fallback_when_the_sequent_is_unavailable() {
+    let vc = enriched_vc(&["named_post"], "failed", json!(null));
+    let triage = &vc["triage"];
+    assert_eq!(triage["sequent_available"], false, "{vc}");
+    assert_eq!(triage["status"], "failed", "{vc}");
+    assert_eq!(triage["next"], "read_wp_print_or_annotation", "{vc}");
+    // Static guidance: no call that could drop scope or loop on itself.
+    assert!(
+        triage.get("next_step").is_none() && triage["next"].is_string(),
+        "{vc}"
+    );
+
+    // A blank formula is unavailable too, not an empty sequent.
+    let blank = enriched_vc(&["named_post"], "unknown", json!("  "));
+    assert_eq!(blank["triage"]["sequent_available"], false, "{blank}");
+}
+
+/// A proved VC pays nothing for any of this.
+#[test]
+fn triage_is_absent_on_a_proved_vc() {
+    let vc = enriched_vc(&["named_post"], "valid", json!("x_0<y_0"));
+    assert!(vc.get("triage").is_none(), "{vc}");
+    assert!(vc.get("failure_classification").is_none(), "{vc}");
+}
+
 /// `getProvers` answers `Name:Version` on 33.0, so a requested `alt-ergo` has
 /// to match `Alt-Ergo:2.6.3`. Getting this wrong is silent and total: nothing
 /// matches, every prover is deselected, and WP returns goals as `noresult`

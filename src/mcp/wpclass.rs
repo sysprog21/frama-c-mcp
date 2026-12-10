@@ -141,7 +141,7 @@ fn classify_failure_reason(
                 // goal name.
                 "Set retry_unproved to tell a slow goal from an unprovable one: it re-runs at double the budget and reports which flip. If none flip, more time is not the fix. This one is a runtime-error check, so read the goal's own predicate rather than its name: the name's trailing number counts siblings from one statement and names none of them, while the predicate says which access is open. context {want: [\"rte_obligations\"]} adds the drafted requires, which no goal carries, and is the fallback when this goal carries no predicate either."
             } else {
-                "Set retry_unproved to tell a slow goal from an unprovable one: it re-runs at double the budget and reports which flip. If none flip, more time is not the fix -- read the VC and supply the missing fact."
+                "Set retry_unproved to tell a slow goal from an unprovable one: it re-runs at double the budget and reports which flip. If none flip, more time is not the fix -- read the VC; a fact it seems to lack is a hypothesis to test, not a diagnosis from the timeout."
             },
         )
     } else if text.contains("prover")
@@ -333,7 +333,7 @@ fn classify_failure_reason(
         (
             "prover_unknown",
             "low",
-            "Inspect the VC details before changing annotations.",
+            "Unknown is not a timeout and not a solver failure: no prover decided this goal. Read the sequent; a fact it lacks is a hypothesis to test, not a diagnosis from the status.",
         )
     };
 
