@@ -1888,6 +1888,61 @@ pub const POINTER_RTE_OPTION: &str = "-warn-invalid-pointer";
 /// what "rte" claims.
 pub const RTE_INDEPENDENT_OF_EVA: &str = "-rte-no-use-eva-results";
 
+/// The argv fragment that keeps RTE goals independent of Eva, from the banner
+/// printed by `frama-c -version`.
+///
+/// Frama-C 32.1 has no such option: it rejects `-rte-no-use-eva-results` as
+/// unknown and aborts the launch. It also has nothing to opt out of, since a
+/// run on 32.1 with `-eva -wp -wp-rte` still generates the same obligations
+/// (the rte-after-eva fixture). The omission is therefore keyed on the exact
+/// known case: a banner that parses to 32.1. A newer release, an
+/// unparseable banner and a failed probe all keep the flag, so uncertainty
+/// fails closed, toward independence from Eva, and a launch that then aborts
+/// says so by naming the option. The version parser is the one the self-check
+/// uses, so there is no second notion of what a banner says. A help-text probe
+/// was rejected: it would be a second capability heuristic, and absence of a
+/// string in help output cannot tell "no such option" from "help changed".
+pub fn rte_independence_for_banner(banner: Option<&str>) -> Vec<String> {
+    let before_switch = banner
+        .and_then(selfcheck::frama_c_version)
+        .is_some_and(|version| version == (32, 1));
+    if before_switch {
+        Vec::new()
+    } else {
+        vec![RTE_INDEPENDENT_OF_EVA.to_string()]
+    }
+}
+
+/// Runs `frama-c -version` once under a bound and decides the fragment.
+///
+/// Err when the probe could not produce a banner, so the caller can keep the
+/// flag without caching a transient failure.
+pub async fn probe_rte_independence(frama_c_path: &str) -> Result<Vec<String>, String> {
+    probe_rte_independence_within(frama_c_path, TOOL_PROBE_BUDGET).await
+}
+
+/// probe_rte_independence under a caller's bound, so a test can exercise the
+/// timeout without waiting out the real one.
+pub async fn probe_rte_independence_within(
+    frama_c_path: &str,
+    budget: Duration,
+) -> Result<Vec<String>, String> {
+    let mut cmd = tokio::process::Command::new(frama_c_path);
+    cmd.arg("-version");
+    let output = crate::mcp::proc::output_in_own_group("version probe", cmd, budget)
+        .await
+        .map_err(|_| "timed out".to_string())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("exited with {}", output.status));
+    }
+    let banner = String::from_utf8_lossy(&output.stdout);
+    if selfcheck::frama_c_version(&banner).is_none() {
+        return Err(format!("unrecognised banner {:?}", banner.trim()));
+    }
+    Ok(rte_independence_for_banner(Some(&banner)))
+}
+
 /// The argv for the long-lived main Frama-C process.
 ///
 /// A free function so a test can assert it. It is the only place kernel "-rte"
@@ -1911,6 +1966,7 @@ pub fn main_frama_c_args(
     files: &[String],
     options: &ProjectLoadOptions,
     socket_path: &Path,
+    rte_independence: &[String],
 ) -> Vec<String> {
     let mut command_line = vec![frama_c_path.to_string()];
     command_line.extend(project_cli_args(options));
@@ -1920,7 +1976,9 @@ pub fn main_frama_c_args(
         "ast_utils_plugin".to_string(),
         "-server-socket".to_string(),
         socket_path.display().to_string(),
-        RTE_INDEPENDENT_OF_EVA.to_string(),
+    ]);
+    command_line.extend(rte_independence.iter().cloned());
+    command_line.extend([
         "-wp-prover".to_string(),
         default_wp_provers().to_string(),
         "-wp-model".to_string(),
@@ -2886,6 +2944,8 @@ pub struct FramaCMcpServer {
     parse_probe_slots: Arc<tokio::sync::Semaphore>,
     /// Path to frama-c binary (for spawning sandbox instances + main)
     frama_c_path: String,
+    /// The Eva-independence flags for frama_c_path, probed on first launch.
+    rte_independence: Arc<tokio::sync::OnceCell<Vec<String>>>,
     /// The directory holding the AST printed for the most recent run_e_acsl
     /// with use_current_ast.
     ///
@@ -3604,18 +3664,43 @@ impl FramaCMcpServer {
         Ok(())
     }
 
+    /// The flags that keep RTE goals independent of Eva on this server's
+    /// Frama-C, probed lazily once and shared by the main and sandbox launches.
+    ///
+    /// A failed probe is not cached: the flag is kept for this launch, with a
+    /// warning, and the next launch probes again.
+    pub(crate) async fn rte_independence_args(&self) -> Vec<String> {
+        let probed = self
+            .rte_independence
+            .get_or_try_init(|| probe_rte_independence(&self.frama_c_path))
+            .await;
+        match probed {
+            Ok(args) => args.clone(),
+            Err(reason) => {
+                tracing::warn!(
+                    frama_c = %self.frama_c_path,
+                    %reason,
+                    "frama-c -version probe failed; keeping {RTE_INDEPENDENT_OF_EVA}. \
+                     If the launch fails on an unknown option, the probe is why"
+                );
+                rte_independence_for_banner(None)
+            }
+        }
+    }
+
     fn sandbox_frama_c_command_line(
         &self,
         sandbox_file: &Path,
         socket: &Path,
         rte: crate::state::SandboxRte,
+        rte_independence: &[String],
     ) -> Vec<String> {
         let mut line = vec![
             self.frama_c_path.clone(),
             sandbox_file.display().to_string(),
             "-rte".to_string(),
-            RTE_INDEPENDENT_OF_EVA.to_string(),
         ];
+        line.extend(rte_independence.iter().cloned());
         if rte.unsigned {
             line.extend(UNSIGNED_RTE_OPTIONS.iter().map(|option| option.to_string()));
         }
@@ -3648,8 +3733,9 @@ impl FramaCMcpServer {
         files: &[String],
         project_options: &ProjectLoadOptions,
         socket_path: &Path,
+        rte_independence: &[String],
     ) -> Vec<String> {
-        main_frama_c_args(&self.frama_c_path, files, project_options, socket_path)
+        main_frama_c_args(&self.frama_c_path, files, project_options, socket_path, rte_independence)
     }
 
     /// Starts without a Frama-C process: `client` and `main_frama_c_state`
@@ -3688,6 +3774,7 @@ impl FramaCMcpServer {
                     .unwrap_or(2),
             )),
             frama_c_path,
+            rte_independence: Arc::new(tokio::sync::OnceCell::new()),
             current_ast_dir: Arc::new(AsyncMutex::new(None)),
             current_check_source_dir: Arc::new(AsyncMutex::new(None)),
             main_frama_c_state: Arc::new(AsyncMutex::new(None)),
@@ -4148,7 +4235,7 @@ impl FramaCMcpServer {
         &self,
         sandbox_file: &Path,
         socket: &Path,
-        rte: crate::state::SandboxRte,
+        command_line: &[String],
         state: Arc<RwLock<SessionState>>,
     ) -> Result<(tokio::process::Child, FramaCClient), McpError> {
         use std::process::Stdio;
@@ -4167,8 +4254,6 @@ impl FramaCMcpServer {
         let stderr_log = std::fs::File::create(&stderr_log_path).map_err(|e| {
             McpError::internal_error(format!("failed to create sandbox stderr log: {}", e), None)
         })?;
-
-        let command_line = self.sandbox_frama_c_command_line(sandbox_file, socket, rte);
 
         // Inside the sandbox's own directory, so it goes when the sandbox does
         // and adds no second thing to clean up. That directory already lives
@@ -4419,8 +4504,13 @@ impl FramaCMcpServer {
         // parse, and that reload reuses a record for an AST nobody built.
         let ast_parse_source_digest = identity.0.clone();
 
-        let command_line =
-            self.main_frama_c_command_line(&new_files, &new_project_options, &socket_path);
+        let rte_independence = self.rte_independence_args().await;
+        let command_line = self.main_frama_c_command_line(
+            &new_files,
+            &new_project_options,
+            &socket_path,
+            &rte_independence,
+        );
         let tmp_dir = frama_c_tmp_dir().map_err(|error| {
             McpError::internal_error(format!("create a TMPDIR for frama-c: {error}"), None)
         })?;

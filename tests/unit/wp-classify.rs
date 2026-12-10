@@ -2824,6 +2824,7 @@ fn a_load_that_proves_runtime_errors_does_not_ask_the_kernel_for_them() {
         &["a.c".to_string()],
         &options,
         std::path::Path::new("/tmp/s.sock"),
+        &frama_c_mcp::mcp::server::rte_independence_for_banner(Some("33.0 (Arsenic)")),
     );
     assert!(
         !args.iter().any(|a| a == "-rte"),
@@ -2843,6 +2844,7 @@ fn a_load_that_proves_runtime_errors_does_not_ask_the_kernel_for_them() {
         &["a.c".to_string()],
         &with_machdep,
         std::path::Path::new("/tmp/s.sock"),
+        &frama_c_mcp::mcp::server::rte_independence_for_banner(Some("33.0 (Arsenic)")),
     );
     assert!(args.windows(2).any(|w| w == ["-machdep", "gcc_x86_64"]), "{args:?}");
 }
@@ -2853,16 +2855,101 @@ fn a_load_that_proves_runtime_errors_does_not_ask_the_kernel_for_them() {
 // for main's one call proved 5/5 with its goal never generated.
 #[test]
 fn the_main_process_generates_runtime_error_goals_regardless_of_eva() {
-    let args = frama_c_mcp::mcp::server::main_frama_c_args(
-        "frama-c",
-        &["a.c".to_string()],
-        &ProjectLoadOptions { rte: true, ..Default::default() },
-        std::path::Path::new("/tmp/s.sock"),
-    );
-    assert!(
-        args.iter().any(|a| a == frama_c_mcp::mcp::server::RTE_INDEPENDENT_OF_EVA),
-        "{args:?}"
-    );
+    use frama_c_mcp::mcp::server::{main_frama_c_args, rte_independence_for_banner, RTE_INDEPENDENT_OF_EVA};
+    let socket = std::path::Path::new("/tmp/s.sock");
+    let options = ProjectLoadOptions { rte: true, ..Default::default() };
+    for (banner, expect_flag) in [("32.1 (Germanium)", false), ("33.0 (Arsenic)", true)] {
+        let args = main_frama_c_args(
+            "frama-c",
+            &["a.c".to_string()],
+            &options,
+            socket,
+            &rte_independence_for_banner(Some(banner)),
+        );
+        assert_eq!(args.iter().any(|arg| arg == RTE_INDEPENDENT_OF_EVA), expect_flag, "{args:?}");
+        assert!(args.windows(2).any(|pair| pair == ["-server-socket", "/tmp/s.sock"]), "{args:?}");
+    }
+}
+
+// 32.1 rejects -rte-no-use-eva-results as an unknown option and has no Eva
+// results for the RTE generator to ignore, so only a banner that names
+// the verified 32.1 release omits it. Everything uncertain keeps it.
+#[test]
+fn the_eva_switch_is_omitted_only_for_a_banner_known_to_predate_it() {
+    use frama_c_mcp::mcp::server::{rte_independence_for_banner as f, RTE_INDEPENDENT_OF_EVA};
+    let kept = vec![RTE_INDEPENDENT_OF_EVA.to_string()];
+    assert!(f(Some("32.1 (Germanium)")).is_empty());
+    assert_eq!(f(Some("32.0")), kept);
+    assert_eq!(f(Some("33.0 (Arsenic)")), kept);
+    assert_eq!(f(Some("34.1")), kept);
+    assert_eq!(f(Some("not a version")), kept);
+    assert_eq!(f(None), kept);
+}
+
+#[cfg(unix)]
+fn version_stub(dir: &std::path::Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+// A script just written can be briefly busy when another test thread forks
+// while its write fd is still open, which is the kernel's doing and not the
+// probe's, so the stub tests retry that one error.
+#[cfg(unix)]
+async fn probe_stub(path: &str) -> Result<Vec<String>, String> {
+    let mut result = frama_c_mcp::mcp::server::probe_rte_independence(path).await;
+    for _ in 0..20 {
+        if !matches!(&result, Err(e) if e.contains("Text file busy")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        result = frama_c_mcp::mcp::server::probe_rte_independence(path).await;
+    }
+    result
+}
+
+// The probe itself, against stub binaries so no installed Frama-C decides it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_version_probe_decides_from_the_banner_and_errs_when_it_cannot_read_one() {
+    use frama_c_mcp::mcp::server::RTE_INDEPENDENT_OF_EVA;
+    let probe = probe_stub;
+    let dir = tempfile::tempdir().unwrap();
+    let old = version_stub(dir.path(), "old", "echo '32.1 (Germanium)'");
+    let new = version_stub(dir.path(), "new", "echo '33.0 (Arsenic)'");
+    let failing = version_stub(dir.path(), "failing", "echo '32.1'; exit 1");
+    let garbled = version_stub(dir.path(), "garbled", "echo 'hello'");
+    assert_eq!(probe(&old).await, Ok(vec![]));
+    assert_eq!(probe(&new).await, Ok(vec![RTE_INDEPENDENT_OF_EVA.to_string()]));
+    assert!(probe(&failing).await.is_err());
+    assert!(probe(&garbled).await.is_err());
+    assert!(probe(&dir.path().join("missing").display().to_string()).await.is_err());
+}
+
+// A hung binary is bounded rather than stalling the launch.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hung_version_probe_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let hung = version_stub(dir.path(), "hung", "sleep 600");
+    let probe = || {
+        frama_c_mcp::mcp::server::probe_rte_independence_within(
+            &hung,
+            std::time::Duration::from_millis(200),
+        )
+    };
+    let mut result = probe().await;
+    for _ in 0..20 {
+        if !matches!(&result, Err(e) if e.contains("Text file busy")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        result = probe().await;
+    }
+    assert_eq!(result, Err("timed out".to_string()));
 }
 
 // The advertised model list is what Frama-C documents; this server validates

@@ -7,7 +7,7 @@ matrix stays on Frama-C 33.0.
 | Lane | Toolchain | Observed result |
 | --- | --- | --- |
 | Baseline | Frama-C 33.0 (Arsenic), OCaml 5.2.1, Alt-Ergo 2.6.3 | Plug-in build and regression suite pass |
-| Plug-in floor | Frama-C 32.1 (Germanium), OCaml 4.14.2 | Plug-in build passes. The socket launcher passes `-rte-no-use-eva-results`, which 32.1 rejects |
+| Plug-in floor | Frama-C 32.1 (Germanium), OCaml 4.14.2 | Plug-in build and socket launch pass. Full Eva and WP request compatibility remains open |
 | Candidate | Frama-C 34.0~beta (Selenium), OCaml 5.3.0, Alt-Ergo 2.6.3 | Plug-in build, installation and plug-in regression suite pass |
 
 On the beta, the first build failed on the change from paired locations to
@@ -62,7 +62,26 @@ Those diagnostics did not appear with the same inputs on 33.0.
 
 The next qualification needs a version-aware marker and property protocol,
 compatible request mappings, and a full test rerun with beta-specific
-baselines. The 32.1 floor result covers plug-in compilation.
+baselines.
+
+## Germanium socket launch follow-up
+
+Frama-C 32.1 rejected `-rte-no-use-eva-results` before opening the
+socket. Both launchers now omit that option when a bounded version probe
+identifies 32.1. They pass it on 33.0 and on versions or banners whose
+behaviour is unverified.
+
+The main and sandbox sockets started on 32.1. The
+`tests/fixtures/rte-after-eva.c` batch proof closed 7 of 8 goals both
+without Eva and with Eva run first. The modular
+`typed_g_assert_rte_mem_access` goal stayed open in both runs. On 33.0,
+the socket test `eva_running_first_does_not_remove_runtime_error_goals`
+also passed.
+
+Full 32.1 socket analysis still needs request compatibility. Germanium
+does not provide `plugins.wp.setCacheMode` and several Eva requests used
+by the current server. The launcher reports these errors through the
+analysis tools after the successful connection.
 
 ## Test commands
 

@@ -233,8 +233,14 @@ impl FramaCMcpServer {
                 pointer: state.project_options.pointer_rte_requested,
             })
             .unwrap_or_default();
+        let command_line = self.sandbox_frama_c_command_line(
+            &sandbox_file,
+            &sandbox_socket,
+            rte,
+            &self.rte_independence_args().await,
+        );
         let (sandbox_child, sandbox_client) = self
-            .spawn_sandbox_frama_c(&sandbox_file, &sandbox_socket, rte, session)
+            .spawn_sandbox_frama_c(&sandbox_file, &sandbox_socket, &command_line, session)
             .await?;
         let sandbox_pid = sandbox_child.id().unwrap_or(0);
 
@@ -276,7 +282,7 @@ impl FramaCMcpServer {
             created_at: now.clone(),
             last_activity: now,
             deleted: false,
-            command_line: self.sandbox_frama_c_command_line(&sandbox_file, &sandbox_socket, rte),
+            command_line,
             rte,
 
             // Both logs: Frama-C writes its diagnostics to stdout, so a
