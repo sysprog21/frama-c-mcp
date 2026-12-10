@@ -62,7 +62,7 @@ let rec collect_type col typ =
      end
    | _ -> ());
   (* Then unroll and recurse into structural types *)
-  match Ast_types.unroll_node typ with
+  match Ast_utils_compat.ty_unroll_node typ with
   | TComp ci ->
     if not (Hashtbl.mem col.comp_keys ci.ckey) then begin
       Hashtbl.replace col.comp_keys ci.ckey ();
@@ -122,7 +122,7 @@ let collect_acsl_function_decl col vi =
 
 let collect_acsl_varinfo col vi =
   if vi.vglob then
-    if Ast_types.is_fun vi.vtype then
+    if Ast_utils_compat.ty_is_fun vi.vtype then
       collect_acsl_function_decl col vi
     else
       collect_acsl_global_var col vi
@@ -195,7 +195,7 @@ let emit_empty_stub col spec callee_vi loc =
     col.funs <- GFunDecl (spec, callee_vi, loc) :: col.funs;
   let empty_fundec = Cil.emptyFunction callee_vi.vname in
   empty_fundec.svar <- callee_vi;
-  (match Ast_types.unroll_node callee_vi.vtype with
+  (match Ast_utils_compat.ty_unroll_node callee_vi.vtype with
    | TFun (_, Some args, _) ->
      let formals = List.mapi (fun i (name, typ, _attrs) ->
        let vname = if name = "" then Printf.sprintf "_arg%d" i else name in
@@ -255,7 +255,7 @@ class collect_init_visitor col ~target_vid = object
 
   method! vlval = function
     | (Var vi, _) when vi.vglob && vi.vid <> target_vid
-                      && Ast_types.is_fun vi.vtype ->
+                      && Ast_utils_compat.ty_is_fun vi.vtype ->
       (* Function pointer reference inside initializer (e.g. &parse_func in dispatch table) *)
       if not (Hashtbl.mem col.fun_vids vi.vid) then begin
         Hashtbl.replace col.fun_vids vi.vid ();
@@ -321,7 +321,7 @@ class collect_visitor col ~target_vid = object(self)
      this into a block-local init and visits the callee varinfo through
      visitCilVarUse → vvrbl, NOT through vlval). *)
   method! vvrbl vi =
-    if vi.vglob && Ast_types.is_fun vi.vtype && vi.vid <> target_vid
+    if vi.vglob && Ast_utils_compat.ty_is_fun vi.vtype && vi.vid <> target_vid
        && not (Hashtbl.mem col.fun_vids vi.vid)
     then begin
       Hashtbl.replace col.fun_vids vi.vid ();
@@ -342,7 +342,7 @@ class collect_visitor col ~target_vid = object(self)
     DoChildren
 
   method! vlval = function
-    | (Var vi, _) when vi.vglob && Ast_types.is_fun vi.vtype
+    | (Var vi, _) when vi.vglob && Ast_utils_compat.ty_is_fun vi.vtype
                       && vi.vid <> target_vid ->
       (* Function reference via direct Call instruction.
          Excluding target function itself to avoid duplicate definition

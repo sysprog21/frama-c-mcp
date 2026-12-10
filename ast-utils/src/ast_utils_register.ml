@@ -180,7 +180,12 @@ let () =
     (fun localizable ->
        ok_json
          [("function",
+#if FRAMAC_MAJOR >= 34
+           (* 34 moved Printer_tag from the kernel into the server library. *)
+           match Server.Printer_tag.kf_of_localizable localizable with
+#else
            match Printer_tag.kf_of_localizable localizable with
+#endif
            | None -> `Null
            | Some kf -> `String (Kernel_function.get_name kf))])
 

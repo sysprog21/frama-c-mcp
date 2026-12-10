@@ -20,7 +20,7 @@ let emitter = Emitter.create "ast-utils"
 (* ====== Internal: typing context ====== *)
 
 (** Exception for typing errors (mirrors Logic_parse_string.Error). *)
-exception Typing_error of Cil_types.location * string
+exception Typing_error of Ast_utils_compat.loc * string
 
 (** Resolve a C variable by name. Scope depends on [kinstr]:
     - [Kglobal] (funspec context): formals only — ACSL §2.3 restricts
@@ -259,7 +259,7 @@ let type_spec ?label kf spec_string =
       (val make_typer kf Kglobal : Logic_typing.S) in
     (* Get source position for error messages *)
     let vi = Kernel_function.get_vi kf in
-    let pos = fst (vi.vdecl) in
+    let pos = Ast_utils_compat.loc_start vi.vdecl in
     (* Parse ACSL string → Logic_ptree.spec *)
     match Logic_lexer.spec (pos, spec_string) with
     | None ->
@@ -289,7 +289,7 @@ let type_annot ?label kf stmt annot_string =
     let module LT =
       (val make_typer kf (Kstmt stmt) : Logic_typing.S) in
     let loc = Cil_datatype.Stmt.loc stmt in
-    let pos = fst loc in
+    let pos = Ast_utils_compat.loc_start loc in
     (* Parse ACSL string → Logic_ptree.annot list *)
     let parsed_list =
       match Logic_lexer.annot (pos, annot_string) with
@@ -330,7 +330,7 @@ let type_global global_string =
     sync_typedefs ();
     let module LT = (val make_global_typer () : Logic_typing.S) in
     let loc = Ast_utils_compat.loc_unknown in
-    match Logic_lexer.annot (fst loc, global_string) with
+    match Logic_lexer.annot (Ast_utils_compat.loc_start loc, global_string) with
     | Some (_, Logic_ptree.Adecl decls) ->
       let globals = List.filter_map LT.annot decls in
       if globals = [] then Error "ACSL global declaration produced no annotation"

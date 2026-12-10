@@ -129,7 +129,7 @@ Core reasons for choosing A:
 The supported range is Frama-C 32.1 through 33.0: 32.1 is the oldest the
 ast-utils plugin compiles against, and 33.0 is what CI measures proof counts
 under. Kernel APIs moved between the two. `ast-utils/src/ast_utils_compat.ml` wraps
-every difference a function can absorb (locations, `Cil.mkBinOp`), and
+function-level API differences such as locations, `Cil.mkBinOp` and C type accessors, and
 `ast-utils/src/ast_utils_export.ml` carries the two that a wrapper cannot, the
 integer and float kind match arms, where a constructor exists on only one
 version. A dune rule
