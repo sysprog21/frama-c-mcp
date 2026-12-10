@@ -2506,6 +2506,19 @@ impl FramaCMcpServer {
         if let Some(smoke_probe) = smoke_probe {
             response["smoke_probe"] = smoke_probe;
         }
+        if rte {
+            let (findings, unavailable) = match client
+                .get("plugins.ast-utils.getGuaranteedRte", json!(probe_functions))
+                .await
+            {
+                Ok(serde_json::Value::Array(findings)) => (findings, None),
+                Ok(_) => (Vec::new(), Some("Invalid guaranteed RTE response from ast-utils.".into())),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            };
+            if let Some(gap) = rte_diagnostic_gap(findings, unavailable) {
+                response["rte_diagnostic_gap"] = gap;
+            }
+        }
 
         self.attach_run_wp_receipt(
             client,
@@ -2922,6 +2935,7 @@ impl FramaCMcpServer {
             }));
         }
         gaps.extend(wp_message_gaps(messages, model));
+        gaps.extend(input_wp.get("rte_diagnostic_gap").cloned());
 
         // Not from the drain, though it took a measurement to learn that. WP
         // emits its memory-model hypotheses from the batch entry point, and the

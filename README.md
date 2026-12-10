@@ -696,6 +696,8 @@ payload contract and the change rule. The full set:
 | `AST_UNCLASSIFIED_WARNING` | Frama-C emitted parse warnings in categories this server has not classified, so their effect on the analyzed program is unknown |
 | `WP_VERIFICATION_SKIPPED` | WP refused a function outright, a non-natural loop or a recursive entry point, and generated no goal for its contract |
 | `WP_ANNOTATION_SKIPPED` | WP discarded an annotation it does not support, a statement contract or a statement-level invariant, while the goals around it still report valid |
+| `RTE_GUARANTEED` | Frama-C settled a generated runtime-error assertion as false if reached before WP scheduled its goals |
+| `RTE_DIAGNOSTICS_UNAVAILABLE` | The proof run could not read the runtime-error diagnostics for its selected scope |
 | `WP_UNSOUND_ENCODING` | WP warned that its encoding can prove false properties here: union access across members, or a logic function interpreted as reading nothing |
 | `GENERATED_CALLEE_SPEC` | A callee with neither code nor specification got a contract the kernel invented, which every caller's proof rests on |
 | `WP_WEAKENED_MODEL` | The run's memory model used a selector that departs from C semantics: `+cast` (unsafe pointer casts), `+nat` (unbounded integers) or `+real` (exact reals) |

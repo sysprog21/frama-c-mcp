@@ -1545,6 +1545,84 @@ async fn smoke_tests_reach_the_isolated_prover_route() {
     let _ = client.cancel().await;
 }
 
+#[tokio::test]
+async fn guaranteed_rte_reaches_check_socket_and_cli() {
+    let fixture = workspace_path("tests/fixtures/guaranteed-rte.c");
+    let file = fixture.to_str().unwrap();
+    let client = spawn_mcp_client("").await;
+    for (function, isolated) in [
+        (None, false),
+        (None, true),
+        (Some("broken"), false),
+        (Some("broken"), true),
+        (Some("main"), false),
+        (Some("main"), true),
+    ] {
+        let mut params = json!({"files": [file], "function": function, "detail": "full"});
+        if isolated {
+            params["provers"] = json!(["qed"]);
+        }
+        let result = call_tool_json(&client, "check", params).await.unwrap();
+        let gap = &result["wp"]["rte_diagnostic_gap"];
+        let incomplete = result["incomplete"].as_array().unwrap();
+        if function != Some("main") {
+            assert_eq!(result["verdict"], "incomplete", "{result:?}");
+            assert_eq!(gap["code"], "RTE_GUARANTEED", "{result:?}");
+            assert_all_wp_goals_proved(&result["wp"], isolated);
+            assert_eq!(gap["finding_count"], 1, "{gap:?}");
+            assert_eq!(gap["findings"][0]["source"]["line"], 6, "{gap:?}");
+            assert!(incomplete.contains(gap), "{incomplete:?}");
+            assert_eq!(result["wp"]["proof_receipt"]["reported"]["rte_diagnostic_gap"], *gap);
+        } else {
+            assert!(gap.is_null(), "{result:?}");
+            assert!(!incomplete.iter().any(|item| item["code"] == "RTE_GUARANTEED"), "{result:?}");
+        }
+    }
+    let _ = client.cancel().await;
+}
+
+fn assert_all_wp_goals_proved(wp: &Value, isolated: bool) {
+    if isolated {
+        let attempt = &wp["wp_attempts"][0];
+        assert!(attempt["total_goals"].as_u64().is_some_and(|n| n > 0), "{attempt:?}");
+        assert_eq!(attempt["proved_goals"], attempt["total_goals"], "{attempt:?}");
+    } else {
+        assert!(wp["measurement"]["goals"].as_u64().is_some_and(|n| n > 0), "{wp:?}");
+        assert_eq!(wp["measurement"]["unproved"], 0, "{wp:?}");
+    }
+}
+
+#[tokio::test]
+async fn guaranteed_rte_survives_a_log_drain_and_reaches_sandboxes() {
+    let fixture = workspace_path("tests/fixtures/guaranteed-rte.c");
+    let client = spawn_mcp_client("").await;
+    call_tool_json(&client, "reload_project", json!({
+        "files": [fixture.to_str().unwrap()], "rte": false,
+    })).await.unwrap();
+    for _ in 0..2 {
+        let run = call_tool_json(&client, "run_wp", json!({
+            "functions": ["broken"], "cache": "None",
+        })).await.unwrap();
+        let gap = &run["rte_diagnostic_gap"];
+        assert_eq!(gap["code"], "RTE_GUARANTEED", "{run:?}");
+        assert_eq!(run["proof_receipt"]["reported"]["rte_diagnostic_gap"], *gap);
+        call_tool_json(&client, "context", json!({"want": ["messages"]})).await.unwrap();
+    }
+    let created = call_tool_json(&client, "create_sandbox", json!({
+        "function": "broken", "experiment_id": unique_experiment_id("rte"),
+    })).await.unwrap();
+    let sandbox = created["sandbox_name"].as_str().unwrap();
+    for isolated in [false, true] {
+        let mut params = json!({"functions": [sandbox], "cache": "None"});
+        if isolated {
+            params["provers"] = json!(["qed"]);
+        }
+        let run = call_tool_json(&client, "run_wp", params).await.unwrap();
+        assert_eq!(run["rte_diagnostic_gap"]["code"], "RTE_GUARANTEED", "{run:?}");
+    }
+    let _ = client.cancel().await;
+}
+
 /// The message-derived gates reach the isolated prover route too.
 ///
 /// Plural provers send a run down the isolated CLI route, which never touches

@@ -365,6 +365,50 @@ let () =
          in
          Ast_utils_ast.get_rte_obligations kf obligations)
 
+(* Read existing statuses without generating guards or consuming the log. *)
+let () =
+  Server.Request.register
+    ~package
+    ~kind:`GET
+    ~name:"getGuaranteedRte"
+    ~descr:(Markdown.plain "Read generated RTE assertions settled as false by the RTE emitter for the selected functions")
+    ~input:(module Server.Data.Jlist (Server.Data.Jstring))
+    ~output:(module Server.Data.Jany)
+    (fun functions ->
+       let emitter = RteGen.Generator.emitter in
+       let is_guaranteed property =
+         Property_status.fold_on_statuses
+           (fun entry status found ->
+              found ||
+              (Emitter.equal emitter (Emitter.Usable_emitter.get entry.emitter)
+               && status = Property_status.False_if_reachable))
+           property false
+       in
+       let functions = List.fold_left
+           (fun set name -> Datatype.String.Set.add name set)
+           Datatype.String.Set.empty functions in
+       let findings =
+         Alarms.to_seq ()
+         |> Seq.filter_map
+           (fun (alarm_emitter, kf, stmt, _, _, ca) ->
+              let name = Kernel_function.get_name kf in
+              if Emitter.equal emitter alarm_emitter
+                 && Datatype.String.Set.mem name functions
+              then
+                match ca.annot_content,
+                      List.find_opt is_guaranteed (Property.ip_of_code_annot kf stmt ca)
+                with
+                | AAssert (_, {tp_statement; _}), Some property ->
+                  let predicate = Ast_utils_ast.pp_to_string Printer.pp_predicate tp_statement in
+                  let source = Ast_utils_ast.loc_to_json (Property.location property) in
+                  Some (`Assoc ["function", `String name; "predicate", `String predicate;
+                                "source", source])
+                | _ -> None
+              else None)
+         |> List.of_seq
+       in
+       `List findings)
+
 (* ====== getAcslValidation ====== *)
 
 let () =

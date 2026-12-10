@@ -181,6 +181,8 @@ pub fn check_blocked_reason(incomplete: &[serde_json::Value]) -> String {
 /// whole crate.
 pub mod incomplete_code {
     pub const RTE_DISABLED: &str = "RTE_DISABLED";
+    pub const RTE_GUARANTEED: &str = "RTE_GUARANTEED";
+    pub const RTE_DIAGNOSTICS_UNAVAILABLE: &str = "RTE_DIAGNOSTICS_UNAVAILABLE";
     pub const EVA_NOT_RUN: &str = "EVA_NOT_RUN";
     pub const WP_NOT_RUN: &str = "WP_NOT_RUN";
     pub const WP_STILL_RUNNING: &str = "WP_STILL_RUNNING";
@@ -233,6 +235,8 @@ pub mod incomplete_code {
     // links the library built without that cfg.
     pub const ALL: &[&str] = &[
         RTE_DISABLED,
+        RTE_GUARANTEED,
+        RTE_DIAGNOSTICS_UNAVAILABLE,
         EVA_NOT_RUN,
         WP_NOT_RUN,
         WP_STILL_RUNNING,
@@ -910,6 +914,15 @@ pub fn gap_guidance(code: &str) -> serde_json::Value {
              entry point is real recursion reached from the entry function, which needs a \
              non-recursive wrapper."
         }
+        incomplete_code::RTE_GUARANTEED => {
+            "Inspect reachability at each reported location. Fix reachable operations or remove \
+             dead branches where possible. Frama-C settled these assertions before WP scheduled \
+             its goals, so even a complete WP goal count cannot settle reachability."
+        }
+        incomplete_code::RTE_DIAGNOSTICS_UNAVAILABLE => {
+            "The proof run could not read the RTE evidence for its selected scope. Check the \
+             Frama-C attempt results or use self_check to check the ast-utils installation."
+        }
         incomplete_code::WP_ANNOTATION_SKIPPED => {
             "WP discarded this annotation without proving or using it, and the goals around it \
              still report valid. A statement contract has to become a function with its own \
@@ -1233,6 +1246,30 @@ pub fn wp_message_gaps(
         }));
     }
     gaps
+}
+
+/// A guaranteed alarm can be absent from WP's goal table. Keep the finding
+/// even if the attempt that printed it later failed.
+pub(crate) fn rte_diagnostic_gap(
+    mut findings: Vec<serde_json::Value>,
+    unavailable: Option<String>,
+) -> Option<serde_json::Value> {
+    if findings.is_empty() {
+        return unavailable.map(|reason| json!({
+            "code": incomplete_code::RTE_DIAGNOSTICS_UNAVAILABLE,
+            "reason": reason,
+        }));
+    }
+    findings.sort_by_cached_key(serde_json::Value::to_string);
+    findings.dedup();
+    let finding_count = findings.len();
+    Some(json!({
+        "code": incomplete_code::RTE_GUARANTEED,
+        "reason": "Frama-C settled an RTE assertion as false if reached before WP scheduled its goals.",
+        "finding_count": finding_count,
+        "findings": findings.into_iter().take(20).collect::<Vec<_>>(),
+        "unavailable_reason": unavailable,
+    }))
 }
 
 /// The probe entries that name a function and the separations WP assumed for

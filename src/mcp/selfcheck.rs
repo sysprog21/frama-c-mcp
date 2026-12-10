@@ -52,6 +52,7 @@ pub const AST_UTILS_REQUESTS: &[AstUtilsSpec] = &[
     // Backs check's assumed_definitions. Whole-program, so null is its input.
     ("plugins.ast-utils.getRecursiveLogic", ProbeKind::Get, true),
     ("plugins.ast-utils.getRteObligations", ProbeKind::Get, true),
+    ("plugins.ast-utils.getGuaranteedRte", ProbeKind::Get, true),
     ("plugins.ast-utils.getAcslValidation", ProbeKind::Get, true),
 
     // Where each WP goal's verdict came from. Probed with an empty goal list,
@@ -287,6 +288,7 @@ fn probe_payload(request: &str) -> serde_json::Value {
         "plugins.ast-utils.getLoopEffects" => json!("main"),
         "plugins.ast-utils.getLogicDeps" => json!("main"),
         "plugins.ast-utils.getRteObligations" => json!("main"),
+        "plugins.ast-utils.getGuaranteedRte" => json!([]),
         "plugins.ast-utils.getAcslValidation" => json!({
             "function": "main",
             "kind": "spec",

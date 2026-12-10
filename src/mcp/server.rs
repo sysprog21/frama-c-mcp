@@ -3484,6 +3484,13 @@ impl FramaCMcpServer {
             )
             .await?,
         );
+        let mut reported = json!({
+            "failure_kind": response["failure_kind"].clone(),
+            "wp_timeout_triage": response["wp_timeout_triage"].clone(),
+        });
+        if let Some(gap) = response.get("rte_diagnostic_gap") {
+            reported["rte_diagnostic_gap"] = gap.clone();
+        }
         response["proof_receipt"] = self
             .proof_receipt(Some(client), ProofReceiptRequest {
                 tool: "run_wp",
@@ -3493,10 +3500,7 @@ impl FramaCMcpServer {
                 goals: wp_goals,
                 stable_scope: report_function,
                 goals_status_source: "wp_fetch_goals",
-                reported: json!({
-                    "failure_kind": response["failure_kind"].clone(),
-                    "wp_timeout_triage": response["wp_timeout_triage"].clone(),
-                }),
+                reported,
                 properties: &receipt_properties,
                 ast_source,
                 ast_digest: None,

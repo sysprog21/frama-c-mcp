@@ -15,7 +15,7 @@
 
 use super::*;
 use crate::mcp::server::checkgaps::{
-    PROBE_READ_FROM_RETRY_OUTPUT, PROBE_READ_FROM_SEPARATE_RUN, probe_absent,
+    PROBE_READ_FROM_RETRY_OUTPUT, PROBE_READ_FROM_SEPARATE_RUN, probe_absent, rte_diagnostic_gap,
 };
 use crate::mcp::server::receipt::ISOLATED_RETRY_NO_AST;
 
@@ -166,6 +166,17 @@ impl FramaCMcpServer {
                     .then(|| triage.clone())
             })
             .unwrap_or_else(wp_timeout_triage_none);
+        let rte_gap = if rte_enabled {
+            let unavailable = complete.is_none().then(|| {
+                "No isolated Frama-C attempt completed successfully; see wp_attempts for exit codes.".into()
+            });
+            rte_diagnostic_gap(
+                cli_messages.iter().filter_map(cli_guaranteed_rte_finding).collect(),
+                unavailable,
+            )
+        } else {
+            None
+        };
 
         let mut response = json!({
             "wp_attempts": attempts,
@@ -281,6 +292,15 @@ impl FramaCMcpServer {
             .await;
         }
         response["messages"] = json!(cli_messages);
+        let mut reported = json!({
+            "failure_kind": response["failure_kind"].clone(),
+            "wp_timeout_triage": response["wp_timeout_triage"].clone(),
+            "wp_attempts": response["wp_attempts"].clone(),
+        });
+        if let Some(gap) = rte_gap {
+            reported["rte_diagnostic_gap"] = gap.clone();
+            response["rte_diagnostic_gap"] = gap;
+        }
         let receipt = self
             .proof_receipt(
                 None,
@@ -292,11 +312,7 @@ impl FramaCMcpServer {
                     goals: &[],
                     stable_scope: None,
                     goals_status_source: ISOLATED_RETRY_NO_AST,
-                    reported: json!({
-                        "failure_kind": response["failure_kind"].clone(),
-                        "wp_timeout_triage": response["wp_timeout_triage"].clone(),
-                        "wp_attempts": response["wp_attempts"].clone(),
-                    }),
+                    reported,
                     // No goals in an isolated CLI retry payload.
                     properties: &HashMap::new(),
 
@@ -584,6 +600,20 @@ pub fn parse_cli_messages(text: &str) -> Vec<serde_json::Value> {
         messages.push(message);
     }
     messages
+}
+
+// Batch Frama-C 32.1 and 33.0 print this as an RTE warning without a
+// function name. The stdio fixture pins the text on the live retry path.
+fn cli_guaranteed_rte_finding(message: &serde_json::Value) -> Option<serde_json::Value> {
+    if message["plugin"] != "rte" || message["kind"] != "WARNING" {
+        return None;
+    }
+    let assertion = message["message"].as_str()?.strip_prefix("guaranteed RTE: assert ")?;
+    Some(json!({
+        "function": null,
+        "predicate": assertion.trim_end_matches(';'),
+        "source": message["source"],
+    }))
 }
 
 /// WP's smoke-test results in a batch run's output.

@@ -299,6 +299,20 @@ absence read as a clean result.
   reports what actually ran. Measured on `smoke-vacuous.c`: `SMOKE_TEST_FAILED`
   naming the doomed goal, where the same call reported nothing before.
 
+#### Guaranteed runtime errors
+
+Frama-C can classify an RTE assertion as false before WP schedules any
+goals. Socket proofs read the RTE emitter's status for generated assertions in
+the selected functions. The warning log is consumed on read and the generator
+does not repeat the warning when its assertions already exist. Isolated proofs
+read the batch RTE diagnostic from each attempt. The proof response, its receipt
+and the enclosing check carry `RTE_GUARANTEED` or
+`RTE_DIAGNOSTICS_UNAVAILABLE` when applicable.
+
+Both routes report the assertion predicate and its source location when
+available. Batch diagnostics lack a function name and source column, so the
+finding has `function: null` and the location carries only a file and line.
+
 ### 3.4 Invented callee contracts
 
 `GENERATED_CALLEE_SPEC` for each kernel message in category
