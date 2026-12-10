@@ -335,6 +335,19 @@ absence read as a clean result.
   `smoke_test_gaps` reads one field either way, and `effective_wp_config.smoke`
   reports what actually ran. Measured on `smoke-vacuous.c`: `SMOKE_TEST_FAILED`
   naming the doomed goal, where the same call reported nothing before.
+- **Isolated WP attempts supply aggregate evidence to `check`.** The batch
+  processes exit before the response and report proved and total counts per
+  attempt when available. Their results never populate the socket goal table.
+  A successful attempt leaves `wp_goals` null and records
+  `WP_ISOLATED_GOALS_UNAVAILABLE`, with the counts identified as aggregate
+  evidence. `check` stays incomplete because goal identities, per-goal status
+  and assumptions cannot be audited from those counts. Counts from separate
+  attempts cannot be added. The live property table can still identify axioms
+  and report Eva findings. The receipt carries the batch attempt summaries
+  and omits goal rows, so it never attaches live property statuses to batch
+  goals. Lemma proof status needs individual batch goals or a socket proof.
+  If every attempt fails, `check` reports
+  `WP_NOT_RUN` and keeps the attempted exit statuses in `wp.wp_attempts`.
 
 #### Guaranteed runtime errors
 

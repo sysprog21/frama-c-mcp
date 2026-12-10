@@ -35,6 +35,7 @@ pub struct NextCallInputs<'a> {
     pub backend_diagnosis: &'a serde_json::Value,
     pub anomaly_left_goals_unjudged: bool,
     pub eva_alarms: &'a serde_json::Value,
+    pub wp: &'a serde_json::Value,
     pub wp_goals: &'a serde_json::Value,
     pub incomplete: &'a [serde_json::Value],
     pub wanted: WantedAnalyses,
@@ -58,19 +59,27 @@ pub fn check_next_call(inputs: NextCallInputs<'_>) -> serde_json::Value {
         backend_diagnosis,
         anomaly_left_goals_unjudged,
         eva_alarms,
+        wp,
         wp_goals,
         incomplete,
         wanted,
         function,
     } = inputs;
+    let isolated = super::wpcli::is_isolated_wp_run(wp);
 
     backend_diagnosis
         .get("next_action")
         .filter(|value| anomaly_left_goals_unjudged && value.is_object())
         .cloned()
-        .or_else(|| first_unproved_lemma_next_call(eva_alarms, wp_goals))
+        .or_else(|| {
+            if isolated {
+                return None;
+            }
+            first_unproved_lemma_next_call(eva_alarms, wp_goals)
+        })
         .or_else(|| first_alarm_next_call(eva_alarms))
         .or_else(|| first_wp_goal_next_call(wp_goals, function))
+        .or_else(|| isolated.then(|| isolated_wp_next_call(wp)))
 
         // Only once both sequential analyses ran: with one left out, asking for
         // it is the next call, and the fallback below says so.
@@ -114,6 +123,31 @@ pub fn check_next_call(inputs: NextCallInputs<'_>) -> serde_json::Value {
                 "reason": reason,
             })
         })
+}
+
+fn isolated_wp_next_call(wp: &serde_json::Value) -> serde_json::Value {
+    let config = &wp["effective_wp_config"];
+    let functions = config.get("functions")
+        .filter(|value| value.as_array().is_some_and(|functions| !functions.is_empty()));
+    let mut args = serde_json::Map::new();
+    for (name, value) in [
+        ("functions", functions),
+        ("model", config.get("model")),
+        ("prop", config.pointer("/prop/requested")),
+        ("timeout", config.pointer("/timeout_seconds/effective")),
+        ("par", config.pointer("/parallel/effective")),
+        ("steps", config.get("steps")),
+        ("smoke", config.pointer("/smoke/effective").filter(|value| value.as_bool() == Some(true))),
+    ] {
+        if let Some(value) = value.filter(|v| !v.is_null()) {
+            args.insert(name.to_string(), value.clone());
+        }
+    }
+    json!({
+        "tool": "run_wp",
+        "args": args,
+        "reason": "Use the socket-backed WP route to diagnose individual goals. Its prover configuration can differ from the isolated attempts.",
+    })
 }
 
 /// After every open alarm and goal: a concurrent program whose sequential
@@ -186,6 +220,7 @@ pub mod incomplete_code {
     pub const EVA_NOT_RUN: &str = "EVA_NOT_RUN";
     pub const WP_NOT_RUN: &str = "WP_NOT_RUN";
     pub const WP_STILL_RUNNING: &str = "WP_STILL_RUNNING";
+    pub const WP_ISOLATED_GOALS_UNAVAILABLE: &str = "WP_ISOLATED_GOALS_UNAVAILABLE";
     pub const ALARM_NOT_VALID: &str = "ALARM_NOT_VALID";
     pub const GOAL_NOT_VALID: &str = "GOAL_NOT_VALID";
     pub const PROVER_TIMEOUT: &str = "PROVER_TIMEOUT";
@@ -242,6 +277,7 @@ pub mod incomplete_code {
         EVA_NOT_RUN,
         WP_NOT_RUN,
         WP_STILL_RUNNING,
+        WP_ISOLATED_GOALS_UNAVAILABLE,
         ALARM_NOT_VALID,
         GOAL_NOT_VALID,
         PROVER_TIMEOUT,
@@ -819,7 +855,9 @@ fn step_failure_gaps(
         }));
     }
     if wanted.wp {
-        if check_step_failed(reload) || check_step_failed(wp) || check_step_failed(wp_goals) {
+        if super::wpcli::is_isolated_wp_run(wp) {
+            incomplete.push(isolated_wp_gap(wp));
+        } else if check_step_failed(reload) || check_step_failed(wp) || check_step_failed(wp_goals) {
             incomplete.push(json!({
                 "code": incomplete_code::WP_NOT_RUN,
                 "reason": "WP did not complete, so wp_goals is not proof of no goals.",
@@ -836,6 +874,36 @@ fn step_failure_gaps(
             }));
         }
     }
+}
+
+fn isolated_wp_gap(wp: &serde_json::Value) -> serde_json::Value {
+    let attempts = wp["wp_attempts"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut attempt_counts = Vec::new();
+    for attempt in attempts.iter().filter(|attempt| attempt["success"] == true) {
+        let counts = attempt["proved_goals"].as_u64().zip(attempt["total_goals"].as_u64());
+        let open = counts.and_then(|(proved, total)| total.checked_sub(proved));
+        attempt_counts.push(json!({
+            "prover": attempt["prover"],
+            "proved_goals": attempt["proved_goals"],
+            "total_goals": attempt["total_goals"],
+            "open_goals": open,
+        }));
+    }
+    let completed = attempt_counts.len();
+    if completed == 0 {
+        return json!({
+            "code": incomplete_code::WP_NOT_RUN,
+            "error": "No isolated WP attempt exited successfully. See wp.wp_attempts for the exit statuses.",
+            "reason": "WP did not complete in any isolated attempt."
+        });
+    }
+    json!({
+        "code": incomplete_code::WP_ISOLATED_GOALS_UNAVAILABLE,
+        "reason": "Isolated WP completed. Each attempt supplies aggregate counts when available. Per-goal results and dependencies are unavailable.",
+        "completed_attempts": completed,
+        "failed_attempts": attempts.len() - completed,
+        "attempt_counts": attempt_counts,
+    })
 }
 
 /// The edit that closes a gap, for the codes where the shape is known.
@@ -1593,6 +1661,7 @@ fn property_row_gaps<'a>(
     incomplete: &mut Vec<serde_json::Value>,
     rows: impl IntoIterator<Item = &'a serde_json::Value>,
     wp_goals: &serde_json::Value,
+    audit_lemmas: bool,
 ) {
     // An undischarged runtime-error alarm is as much of a gap as a non-valid WP
     // goal, and `check` used to report "proved" over one.
@@ -1625,7 +1694,7 @@ fn property_row_gaps<'a>(
                 incomplete_code::PROPERTY_DEAD,
                 "EVA proved this code unreachable, so nothing proved about it constrains a run.",
             )
-        } else if property_is_unproved_lemma(alarm, wp_goals) {
+        } else if audit_lemmas && property_is_unproved_lemma(alarm, wp_goals) {
             (
                 incomplete_code::LEMMA_NOT_PROVED,
                 "WP assumes every lemma while discharging other goals, so an undischarged one makes the proofs around it worthless.",
@@ -1669,6 +1738,7 @@ fn property_row_gaps<'a>(
 pub fn unreviewed_assumption_gaps(
     table: &serde_json::Value,
     wp_goals: &serde_json::Value,
+    audit_lemmas: bool,
 ) -> Vec<serde_json::Value> {
     let rows = table
         .as_array()
@@ -1676,7 +1746,7 @@ pub fn unreviewed_assumption_gaps(
         .flatten()
         .filter(|row| property_is_inconsistent(row) || !alarm_is_undischarged(row));
     let mut gaps = Vec::new();
-    property_row_gaps(&mut gaps, rows, wp_goals);
+    property_row_gaps(&mut gaps, rows, wp_goals, audit_lemmas);
     gaps
 }
 
@@ -2184,7 +2254,12 @@ pub fn check_incomplete_items(
         wp_goals,
         wanted,
     );
-    property_row_gaps(&mut incomplete, eva_alarms.as_array().into_iter().flatten(), wp_goals);
+    property_row_gaps(
+        &mut incomplete,
+        eva_alarms.as_array().into_iter().flatten(),
+        wp_goals,
+        !super::wpcli::is_isolated_wp_run(wp),
+    );
     let judged_goals = wp_goal_gaps(&mut incomplete, eva_alarms, wp_goals);
     proofread_finding_gaps(&mut incomplete, wp, &judged_goals);
     incomplete

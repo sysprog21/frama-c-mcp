@@ -203,7 +203,7 @@ own payloads.
 | `eva` | object or null | EVA run result; null when the reload failed or `want` excluded it |
 | `eva_alarms` | array, object, or null | Object when summarized, array when `detail` is `full`, null when EVA did not run |
 | `wp` | object or null | WP run result; null when the reload failed or `want` excluded it |
-| `wp_goals` | array, object, or null | Object when summarized, array when `detail` is `full`, null when WP did not run |
+| `wp_goals` | array, object, or null | Object when summarized, array when `detail` is `full`, null when WP was skipped or used isolated batch attempts. Isolated attempts report their aggregate counts under `wp.wp_attempts` |
 | `wp_backend_diagnosis` | object or null | Non-null when the message stream shows a Why3 abort, so a `FAILED` goal is a crashed prover and not a verdict. Non-null does not imply `incomplete` |
 | `memory_model_probe` | object | What WP assumed about the memory model, read off the run's own probe. Always present, always carries `ran` and `hypotheses`; `ran: false` carries a `reason` instead of claiming an empty list. "Nothing was assumed" and "nobody looked" are different answers and this is the field that separates them |
 | `contract_mutant_probe` | object or null | Null unless `mutants: true`, and null when the reload failed, since there was no program to mutate. Otherwise `{ran, reason, mutants}`, each mutant `{mutant, body, verdict}` with verdict `decorative`, `killed` or `not_applicable`; a mutant the splice refused also carries a `reason` |

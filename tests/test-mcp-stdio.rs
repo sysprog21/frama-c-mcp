@@ -1672,6 +1672,82 @@ async fn message_gates_reach_the_isolated_prover_route() {
     let _ = client.cancel().await;
 }
 
+#[tokio::test]
+async fn check_reports_isolated_batch_counts_without_socket_goal_rows() {
+    for (fixture, expect_open) in [("abs-int-fixed.c", false), ("abs-int-buggy.c", true)] {
+        let file = workspace_path(&format!("tests/fixtures/{fixture}"));
+        let client = spawn_mcp_client(file.to_str().unwrap()).await;
+        call_tool_json(&client, "run_wp", json!({
+            "functions": ["abs_int"], "prover": "alt-ergo", "cache": "None",
+        })).await.unwrap();
+        let socket = call_tool_json(&client, "get_wp_goals", json!({"function": "abs_int"}))
+            .await.unwrap();
+        assert!(socket.as_array().is_some_and(|rows| !rows.is_empty()), "{socket:?}");
+
+        let result = call_tool_json(&client, "check", json!({
+            "function": "abs_int",
+            "want": ["wp"],
+            "provers": ["qed"],
+            "detail": "full",
+        })).await.unwrap();
+        let attempts = &result["wp"]["wp_attempts"];
+        let attempt = &attempts[0];
+        assert_eq!(attempt["exit_code"], 0, "{result:?}");
+        let proved = attempt["proved_goals"].as_u64().expect("proved batch count");
+        let total = attempt["total_goals"].as_u64().expect("total batch count");
+        assert!(total > 0 && proved <= total, "{attempt:?}");
+        assert_eq!(proved < total, expect_open, "{attempt:?}");
+        assert!(result["wp"]["drained"].is_null(), "{result:?}");
+        assert!(result["wp_goals"].is_null(), "{result:?}");
+        assert_eq!(result["verdict"], "incomplete", "{result:?}");
+        let gaps = result["incomplete"].as_array().unwrap();
+        let batch = gaps.iter().find(|gap| gap["code"] == "WP_ISOLATED_GOALS_UNAVAILABLE")
+            .unwrap_or_else(|| panic!("isolated gap missing: {gaps:?}"));
+        assert_eq!(batch["completed_attempts"], 1);
+        assert_eq!(batch["failed_attempts"], 0);
+        assert_eq!(batch["attempt_counts"][0]["open_goals"], total - proved);
+        assert!(!gaps.iter().any(|gap| matches!(gap["code"].as_str(),
+            Some("WP_STILL_RUNNING" | "WP_NOT_RUN" | "GOAL_NOT_VALID"))), "{gaps:?}");
+        assert_eq!(result["proof_receipt"]["reported"]["wp_attempts"], *attempts);
+        assert_eq!(result["proof_receipt"]["goals_status_source"], "unavailable_isolated_cli_attempts");
+        assert_eq!(result["recommended_next_call"]["tool"], "run_wp");
+        assert_eq!(result["recommended_next_call"]["args"]["functions"], json!(["abs_int"]));
+        let diff = raw_call(&client, "get_wp_goals", json!({
+            "function": "abs_int",
+            "since": result["proof_receipt"]["sha256"],
+        })).await;
+        let error = diff.expect_err("an isolated receipt has no goals to diff");
+        assert!(error.contains("has no per-goal results"), "{error}");
+        let _ = client.cancel().await;
+    }
+}
+
+#[tokio::test]
+async fn check_reports_failed_isolated_wp_attempts() {
+    let file = workspace_path("tests/fixtures/abs-int-fixed.c");
+    let client = spawn_mcp_client(file.to_str().unwrap()).await;
+    let result = call_tool_json(&client, "check", json!({
+        "function": "abs_int",
+        "want": ["wp"],
+        "provers": ["frama-mcp-missing-prover-test"],
+        "rte_pointer": true,
+    })).await.unwrap();
+    let attempt = &result["wp"]["wp_attempts"][0];
+    assert_eq!(attempt["success"], false, "{result:?}");
+    assert!(attempt["exit_code"].as_u64().is_some_and(|code| code != 0), "{attempt:?}");
+    assert!(result["wp_goals"].is_null(), "{result:?}");
+    let pointer = &result["rte_coverage"]["pointer_formation"];
+    assert_eq!(pointer.get("enabled"), Some(&Value::Null), "{pointer:?}");
+    assert_eq!(pointer["requested"], true, "{pointer:?}");
+    assert_eq!(result["wp"]["rte_coverage"], result["rte_coverage"]);
+    let gaps = result["incomplete"].as_array().unwrap();
+    assert!(gaps.iter().any(|gap| gap["code"] == "WP_NOT_RUN"), "{gaps:?}");
+    assert!(!gaps.iter().any(|gap| matches!(gap["code"].as_str(),
+        Some("WP_STILL_RUNNING" | "WP_ISOLATED_GOALS_UNAVAILABLE"))), "{gaps:?}");
+    assert_eq!(result["recommended_next_call"]["tool"], "run_wp");
+    let _ = client.cancel().await;
+}
+
 /// A check narrowed by prop says so, and cannot come back proved.
 ///
 /// WP generates goals only for the selected properties, so the ones it skipped

@@ -4,7 +4,7 @@ use super::*;
 
 // The gap machinery, which used to be 900 lines of this file.
 use super::checkgaps::*;
-use super::receipt::trim_receipt_goals;
+use super::receipt::{isolated_receipt_has_no_goals, trim_receipt_goals, CHECK_ISOLATED_NO_GOALS};
 // The verdict predicates, which used to be 583 more.
 use super::verdicts::*;
 
@@ -1858,13 +1858,14 @@ impl FramaCMcpServer {
         wanted: WantedAnalyses,
         function: Option<&str>,
         wp_goals: &serde_json::Value,
+        audit_lemmas: bool,
         incomplete: &mut Vec<serde_json::Value>,
     ) -> Result<Option<serde_json::Value>, McpError> {
         if !wanted.wp || wanted.eva {
             return Ok(None);
         }
         let table = self.eva_alarms_payload(function, None, None).await?;
-        incomplete.extend(unreviewed_assumption_gaps(&table, wp_goals));
+        incomplete.extend(unreviewed_assumption_gaps(&table, wp_goals, audit_lemmas));
         Ok(Some(table))
     }
 }
@@ -2264,6 +2265,10 @@ impl FramaCMcpServer {
             Ok(result) => tool_result_json(result),
             Err(error) => check_step_error(&error),
         };
+        // A failed call or a batch subprocess cannot supply fresh socket rows.
+        if check_step_failed(&wp) || super::wpcli::is_isolated_wp_run(&wp) {
+            return (wp, serde_json::Value::Null);
+        }
         if keep_full_receipt {
             self.restore_full_wp_receipt(&mut wp).await;
         }
@@ -3384,8 +3389,9 @@ impl FramaCMcpServer {
             &wp_goals,
             wanted,
         );
+        let audit_lemmas = !super::wpcli::is_isolated_wp_run(&wp);
         let wp_only_table = self
-            .wp_only_assumption_audit(wanted, params.function.as_deref(), &wp_goals, &mut incomplete)
+            .wp_only_assumption_audit(wanted, params.function.as_deref(), &wp_goals, audit_lemmas, &mut incomplete)
             .await?;
 
         let RunEvidenceGates {
@@ -3426,6 +3432,7 @@ impl FramaCMcpServer {
             backend_diagnosis: &backend_diagnosis,
             anomaly_left_goals_unjudged,
             eva_alarms: &eva_alarms,
+            wp: &wp,
             wp_goals: &wp_goals,
             incomplete: &incomplete,
             wanted,
@@ -3535,6 +3542,17 @@ impl FramaCMcpServer {
             stable_scope,
             properties,
         } = inputs;
+        let mut reported = json!({
+            "verdict": payload["verdict"].clone(),
+            "incomplete": incomplete_digest(&payload["incomplete"]),
+            "wp_failure_kind": wp.get("failure_kind").cloned().unwrap_or_else(|| json!(null)),
+        });
+        let goals_status_source = if super::wpcli::is_isolated_wp_run(wp) {
+            reported["wp_attempts"] = wp["wp_attempts"].clone();
+            CHECK_ISOLATED_NO_GOALS
+        } else {
+            "check_wp_goals"
+        };
         self.proof_receipt(None, ProofReceiptRequest {
             tool: "check",
             source_files: receipt_files,
@@ -3555,12 +3573,8 @@ impl FramaCMcpServer {
             }),
             goals,
             stable_scope,
-            goals_status_source: "check_wp_goals",
-            reported: json!({
-                "verdict": payload["verdict"].clone(),
-                "incomplete": incomplete_digest(&payload["incomplete"]),
-                "wp_failure_kind": wp.get("failure_kind").cloned().unwrap_or_else(|| json!(null)),
-            }),
+            goals_status_source,
+            reported,
             properties,
 
             // check never prints the AST itself. It reaches WP through run_wp,
@@ -5216,6 +5230,12 @@ impl FramaCMcpServer {
         let Some(receipt) = state.receipt_body(since) else {
             return Err(unknown_since_error(since));
         };
+        if receipt["goals_status_source"].as_str().is_some_and(isolated_receipt_has_no_goals) {
+            return Err(McpError::invalid_params(
+                "since receipt came from isolated WP and has no per-goal results",
+                None,
+            ));
+        }
         let functions = receipt
             .pointer("/wp/functions")
             .and_then(|value| value.as_array());

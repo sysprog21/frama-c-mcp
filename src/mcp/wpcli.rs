@@ -19,6 +19,25 @@ use crate::mcp::server::checkgaps::{
 };
 use crate::mcp::server::receipt::ISOLATED_RETRY_NO_AST;
 
+const ISOLATED_RETRY_MODE: &str = "isolated-cli-retry";
+
+pub(super) fn is_isolated_wp_run(wp: &serde_json::Value) -> bool {
+    wp.pointer("/frama_c_options/mode").and_then(serde_json::Value::as_str)
+        == Some(ISOLATED_RETRY_MODE)
+}
+
+fn isolated_rte_coverage(enabled: bool, requested: bool, completed: bool) -> serde_json::Value {
+    if completed {
+        crate::mcp::server::rte_coverage(enabled)
+    } else {
+        json!({"pointer_formation": {
+            "enabled": null,
+            "requested": requested,
+            "note": "Pointer-formation coverage is unavailable because no isolated WP attempt completed successfully.",
+        }})
+    }
+}
+
 /// One isolated CLI retry: which files to load, what to prove in them, and
 /// under which provers.
 ///
@@ -200,7 +219,6 @@ impl FramaCMcpServer {
         } else {
             None
         };
-
         let mut response = json!({
             "wp_attempts": attempts,
             "effective_wp_config": {
@@ -242,12 +260,12 @@ impl FramaCMcpServer {
                 "split_strategy": serde_json::Value::Null,
             },
             "frama_c_options": {
-                "mode": "isolated-cli-retry",
+                "mode": ISOLATED_RETRY_MODE,
                 "files": files,
                 "smoke": smoke,
             },
-            "rte_coverage": crate::mcp::server::rte_coverage(
-                rte_enabled && project_options.pointer_rte(),
+            "rte_coverage": isolated_rte_coverage(
+                project_options.pointer_rte(), project_options.pointer_rte_requested, complete.is_some(),
             ),
             "wp_timeout_triage": timeout_triage,
             "failure_kind": wp_failure_kind_from_tasks(

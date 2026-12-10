@@ -607,6 +607,66 @@ fn a_drained_wp_run_is_not_a_gap() {
     assert!(items.is_empty(), "{items:?}");
 }
 
+#[test]
+fn check_distinguishes_failed_and_completed_isolated_wp_processes() {
+    let failed = json!({"success": false, "exit_code": 1, "proved_goals": 6, "total_goals": 6});
+    let timed_out = json!({"success": false, "exit_code": null});
+    let missing_counts = json!({"success": true, "exit_code": 0, "proved_goals": null, "total_goals": null});
+    for (attempts, code) in [
+        (json!([failed, timed_out]), "WP_NOT_RUN"),
+        (json!([failed, missing_counts]), "WP_ISOLATED_GOALS_UNAVAILABLE"),
+    ] {
+        let items = check_incomplete_items(
+            Some(true),
+            &json!({"ok": true}),
+            &json!({"ok": true}),
+            &json!([{"kind": "lemma", "status": "unknown", "property": "#p1"}]),
+            &json!({"frama_c_options": {"mode": "isolated-cli-retry"}, "wp_attempts": attempts}),
+            &serde_json::Value::Null,
+            WantedAnalyses::BOTH,
+        );
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["code"], code, "{items:?}");
+        if code == "WP_ISOLATED_GOALS_UNAVAILABLE" {
+            assert_eq!(items[0]["failed_attempts"], 1);
+            assert_eq!(items[0]["attempt_counts"].as_array().unwrap().len(), 1);
+            assert!(items[0]["attempt_counts"][0]["open_goals"].is_null());
+        }
+    }
+}
+
+#[test]
+fn an_isolated_check_recommends_socket_wp_with_the_proof_settings() {
+    let wp = json!({
+        "frama_c_options": {"mode": "isolated-cli-retry"},
+        "effective_wp_config": {
+            "functions": ["f"],
+            "model": "Typed+cast",
+            "provers": {"requested": ["qed"]},
+            "prop": {"requested": "@ensures"},
+            "timeout_seconds": {"effective": 5},
+            "parallel": {"effective": 2},
+            "steps": 10,
+            "smoke": {"effective": true},
+        }
+    });
+    let next = check_next_call(NextCallInputs {
+        backend_diagnosis: &serde_json::Value::Null,
+        anomaly_left_goals_unjudged: false,
+        eva_alarms: &serde_json::Value::Null,
+        wp: &wp,
+        wp_goals: &serde_json::Value::Null,
+        incomplete: &[],
+        wanted: WantedAnalyses::BOTH,
+        function: Some("f"),
+    });
+    assert_eq!(next["tool"], "run_wp");
+    assert_eq!(next["args"], json!({
+        "functions": ["f"], "model": "Typed+cast", "prop": "@ensures",
+        "timeout": 5, "par": 2, "steps": 10, "smoke": true,
+    }));
+}
+
 /// EVA swallows its own abort. "Eva not started because globals initialization
 /// is not computable" leaves the compute request successful and the alarm list
 /// empty, which reads as a clean run unless the state is looked at.
@@ -1703,6 +1763,7 @@ fn a_crashed_backend_outranks_the_goal_it_left_unjudged() {
             backend_diagnosis: &diagnosis,
             anomaly_left_goals_unjudged: unjudged,
             eva_alarms: &alarms,
+            wp: &serde_json::Value::Null,
             wp_goals: &goals,
             incomplete: &[],
             wanted: WantedAnalyses::BOTH,
@@ -1731,6 +1792,7 @@ fn the_fallback_separates_a_clean_run_from_a_blocked_one() {
             backend_diagnosis: &json!({}),
             anomaly_left_goals_unjudged: false,
             eva_alarms: &empty,
+            wp: &serde_json::Value::Null,
             wp_goals: &empty,
             incomplete,
             wanted: WantedAnalyses::BOTH,
@@ -1751,6 +1813,7 @@ fn the_fallback_separates_a_clean_run_from_a_blocked_one() {
         backend_diagnosis: &json!({}),
         anomaly_left_goals_unjudged: false,
         eva_alarms: &empty,
+        wp: &serde_json::Value::Null,
         wp_goals: &empty,
         incomplete: &[],
         wanted: WantedAnalyses { eva: true, wp: false },
@@ -2637,6 +2700,7 @@ fn a_program_that_creates_threads_is_a_gap() {
         backend_diagnosis: &json!({}),
         anomaly_left_goals_unjudged: false,
         eva_alarms: &json!([]),
+        wp: &serde_json::Value::Null,
         wp_goals: &json!([]),
         incomplete: &incomplete,
         wanted: WantedAnalyses::BOTH,
@@ -2649,6 +2713,7 @@ fn a_program_that_creates_threads_is_a_gap() {
         backend_diagnosis: &json!({}),
         anomaly_left_goals_unjudged: false,
         eva_alarms: &json!([]),
+        wp: &serde_json::Value::Null,
         wp_goals: &json!([]),
         incomplete: &incomplete,
         wanted: WantedAnalyses { eva: false, wp: true },
@@ -2907,11 +2972,11 @@ fn a_wp_only_run_still_reports_assumed_axioms() {
         {"kind": "assert", "descr": "assert rte,mem_access", "status": "unknown", "property": "#p2"},
         {"kind": "ensures", "descr": "ensures", "status": "valid", "property": "#p3"},
     ]);
-    let gaps = unreviewed_assumption_gaps(&table, &json!([]));
+    let gaps = unreviewed_assumption_gaps(&table, &json!([]), true);
     assert_eq!(gaps.len(), 1, "{gaps:?}");
     assert_eq!(gaps[0]["code"], "ASSUMED_VALID");
     assert_eq!(gaps[0]["property"], "#p1");
-    assert!(unreviewed_assumption_gaps(&json!(null), &json!([])).is_empty());
+    assert!(unreviewed_assumption_gaps(&json!(null), &json!([]), true).is_empty());
 }
 
 /// A WP-only run reads the rest of what the table says WP will not revisit: a
@@ -2927,7 +2992,7 @@ fn a_wp_only_run_reports_disproved_inconsistent_and_unproved_lemma_rows() {
         {"kind": "lemma", "descr": "lemma ok", "status": "valid", "property": "#p4"},
         {"kind": "ensures", "descr": "ensures", "status": "valid", "property": "#p5"},
     ]);
-    let gaps = unreviewed_assumption_gaps(&table, &json!([]));
+    let gaps = unreviewed_assumption_gaps(&table, &json!([]), true);
     let codes: Vec<_> = gaps.iter().map(|gap| gap["code"].as_str().unwrap()).collect();
     assert_eq!(codes, ["PROPERTY_DISPROVED", "PROPERTY_INCONSISTENT", "LEMMA_NOT_PROVED"], "{gaps:?}");
 }

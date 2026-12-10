@@ -429,6 +429,8 @@ test, in `tests/fixtures/pointer-formation.c` and `pointer-formed-unread.c`, bot
 of which prove completely without it. Its goals are classified `rte_pointer`.
 Reserve the nested assertion label `rte: pointer_value:` for Frama-C. WP
 exports that user label with the same name and goal ID shape as a generated guard.
+If every isolated WP attempt fails, `pointer_formation.enabled` is `null` and
+`pointer_formation.requested` records the pointer setting.
 
 `builtin_models` is optional, and false when unset: set it to `true`, on the
 profile or on `reload_project` and `check`, to force-include this server's
@@ -685,6 +687,7 @@ payload contract and the change rule. The full set:
 | `EVA_NOT_RUN` | EVA did not complete, so `eva_alarms` proves nothing |
 | `WP_NOT_RUN` | WP did not complete, so `wp_goals` proves nothing |
 | `WP_STILL_RUNNING` | WP was working when its goals were read, so a goal may be missing entirely |
+| `WP_ISOLATED_GOALS_UNAVAILABLE` | At least one isolated WP attempt completed. `wp.wp_attempts` reports aggregate counts when available. Per-goal results and dependencies remain unaudited |
 | `ALARM_NOT_VALID` | EVA left a generated runtime-error alarm undischarged |
 | `GOAL_NOT_VALID` | WP has a non-valid goal |
 | `PROVER_TIMEOUT` | A prover timed out on a goal |
