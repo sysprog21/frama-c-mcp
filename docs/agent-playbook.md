@@ -816,6 +816,10 @@ re-measured here on Frama-C 33:
 - **Union field access.** WP warns "Accessing union fields with
   Typed model might be unsound." and proves anyway: measured here, 5 of 5 with
   the warning printed three times. Use a tagged struct in the core.
+- **Bit-fields.** Frama-C 34.0 beta warns "Accessing bitfields with Typed model
+  might be unsound." and still proves 4 of 4 goals. Recorded runs on
+  32.1 and 33.0 also prove 4 of 4 goals and emit no bit-field diagnostic.
+  Treat bit-field arithmetic as unchecked on those two versions.
 - **Byte punning**, a `(char *)` over an `int *`. It times out under `Typed`,
   `Typed+cast`, `Typed+nocast` and `Bytes` alike, and the cast degrades
   `assigns` to everything.
@@ -823,6 +827,12 @@ re-measured here on Frama-C 33:
   for this measurement, WP did not model this allocation path. The core takes
   a caller-supplied buffer and its length; projects using WP's dynamic-allocation
   model should validate their configured allocator contracts separately.
+  `check` reports this as `WP_ALLOCATION_UNMODELED`: from WP's "Allocation,
+  initialization and danglingness not yet implemented" warning (`\fresh`,
+  `\freeable`, `\allocable`), from 34.0 beta's "Unsupported allocates/frees
+  clause", and, because 33.0 drops an explicit `allocates` or `frees` clause
+  with no warning at all, from the property table (`evidence:
+  "property_table"`).
 - **`container_of`.** The round trip through the cast times out. Hand the core
   the typed pointer and keep the one cast in the shell.
 

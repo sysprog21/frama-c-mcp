@@ -213,6 +213,8 @@ pub mod incomplete_code {
     pub const WP_VERIFICATION_SKIPPED: &str = "WP_VERIFICATION_SKIPPED";
     pub const WP_ANNOTATION_SKIPPED: &str = "WP_ANNOTATION_SKIPPED";
     pub const WP_UNSOUND_ENCODING: &str = "WP_UNSOUND_ENCODING";
+    pub const WP_ALLOCATION_UNMODELED: &str = "WP_ALLOCATION_UNMODELED";
+    pub const WP_ALLOCATION_EVIDENCE_UNAVAILABLE: &str = "WP_ALLOCATION_EVIDENCE_UNAVAILABLE";
     pub const GENERATED_CALLEE_SPEC: &str = "GENERATED_CALLEE_SPEC";
     pub const WP_WEAKENED_MODEL: &str = "WP_WEAKENED_MODEL";
     pub const SMOKE_TEST_FAILED: &str = "SMOKE_TEST_FAILED";
@@ -267,6 +269,8 @@ pub mod incomplete_code {
         WP_VERIFICATION_SKIPPED,
         WP_ANNOTATION_SKIPPED,
         WP_UNSOUND_ENCODING,
+        WP_ALLOCATION_UNMODELED,
+        WP_ALLOCATION_EVIDENCE_UNAVAILABLE,
         GENERATED_CALLEE_SPEC,
         WP_WEAKENED_MODEL,
         SMOKE_TEST_FAILED,
@@ -931,11 +935,26 @@ pub fn gap_guidance(code: &str) -> serde_json::Value {
         }
         incomplete_code::WP_UNSOUND_ENCODING => {
             "WP warned that its encoding of this construct can prove things that are false, and a \
-             goal reported valid under it is not evidence. For union access, do not state \
+             goal reported valid under it is not evidence. For bit-fields, use a full-width field with explicit range checks. For union access, do not state \
              properties across members: use a tagged struct, or keep the union in unverified \
              code. For a logic function declared without a definition, give it a body or an \
              explicit reads clause, because reads nothing makes every frame property about it \
              hold vacuously."
+        }
+        incomplete_code::WP_ALLOCATION_EVIDENCE_UNAVAILABLE => {
+            "The proof could not audit all allocation clauses in scope. Check the property table \
+             and the selected function's callees, including unresolved indirect calls."
+        }
+        incomplete_code::WP_ALLOCATION_UNMODELED => {
+            "WP does not model allocation here: it either printed that allocation, \
+             initialization and danglingness are not implemented (\\fresh, \\freeable, \
+             \\allocable), or that an allocates/frees clause is unsupported, or the property \
+             table holds an allocates/frees clause WP generated no goal for. A goal reported \
+             valid or an assumption derived from such a predicate or clause is not evidence \
+             about the allocator. Take a caller-supplied buffer in the verified code and keep \
+             allocation in the shell, or validate the allocator separately. Absence of this \
+             code on a Frama-C that prints nothing is not evidence of support: 33.0 drops an \
+             explicit allocates or frees clause silently."
         }
         incomplete_code::GENERATED_CALLEE_SPEC => {
             "This callee has neither code nor a specification, so the kernel invented one: it \
@@ -1199,6 +1218,8 @@ pub fn wp_message_gaps(
             && (text.contains("might be unsound") || text.contains("interpreted as reads nothing"))
         {
             incomplete_code::WP_UNSOUND_ENCODING
+        } else if plugin == "wp" && is_allocation_unmodeled_text(text) {
+            incomplete_code::WP_ALLOCATION_UNMODELED
         } else if plugin == "kernel"
             && field("category") == "annot:missing-spec"
             && text.contains("Neither code nor specification for function")
@@ -1270,6 +1291,79 @@ pub(crate) fn rte_diagnostic_gap(
         "findings": findings.into_iter().take(20).collect::<Vec<_>>(),
         "unavailable_reason": unavailable,
     }))
+}
+
+pub(crate) fn allocation_evidence_unavailable(reason: impl Into<String>) -> serde_json::Value {
+    json!({
+        "code": incomplete_code::WP_ALLOCATION_EVIDENCE_UNAVAILABLE,
+        "reason": reason.into(),
+    })
+}
+
+/// WP's own wording for an allocation feature it does not model.
+///
+/// Measured: 32.1 and 33.0 print the first for \fresh, \freeable and
+/// \allocable; 34.0 beta prints it too and adds the two clause texts. The
+/// clause wordings differ in order and one carries "(skipped)", so both are
+/// listed rather than matched loosely. "\aligned not yet implemented" is a
+/// different feature and is deliberately not taken here.
+fn is_allocation_unmodeled_text(text: &str) -> bool {
+    [
+        "Allocation, initialization and danglingness not yet implemented",
+        "Unsupported allocates/frees clause",
+        "Unsupported frees/allocates clause",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+/// Structural evidence for allocates/frees clauses WP dropped without a word.
+///
+/// Measured on Frama-C 33.0: an explicit allocates or frees clause on a
+/// function produced no warning and no goal, and the property table held it as
+/// kind "allocates" (frees clauses share the kind), so a run proved 6 of 6
+/// around it. Only the table shows it, which is what this reads. Fires on rows
+/// outside the libc, which carries such clauses on malloc and free in every
+/// program. A scoped check supplies the target and its direct callees.
+///
+/// A row establishes that the program declares a clause. The measured WP
+/// versions do not create a goal for these clauses.
+pub fn allocation_clause_gaps(
+    properties: &[serde_json::Value],
+    scope_markers: Option<&[&str]>,
+) -> Vec<serde_json::Value> {
+    const SAMPLE: usize = 20;
+    let rows: Vec<&serde_json::Value> = properties
+        .iter()
+        .filter(|row| row["kind"] == "allocates")
+        .filter(|row| row["from_libc"].as_bool() != Some(true))
+        .filter(|row| scope_markers.is_none_or(|markers| {
+            row["scope"].as_str().is_some_and(|scope| markers.contains(&scope))
+        }))
+        .collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let clauses: Vec<serde_json::Value> = rows
+        .iter()
+        .take(SAMPLE)
+        .map(|row| {
+            json!({
+                "clause": row["descr"],
+                "status": row["status"],
+                "source": row["source"],
+            })
+        })
+        .collect();
+    vec![json!({
+        "code": incomplete_code::WP_ALLOCATION_UNMODELED,
+        "reason": "The program states allocates/frees clauses, and WP generates no obligation \
+                   for them: this Frama-C may drop an allocates or frees clause without any \
+                   warning, so nothing here checks them.",
+        "evidence": "property_table",
+        "clause_count": rows.len(),
+        "clauses": clauses,
+    })]
 }
 
 /// The probe entries that name a function and the separations WP assumed for

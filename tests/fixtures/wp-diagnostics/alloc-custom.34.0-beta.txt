@@ -1,0 +1,22 @@
+[kernel] Parsing tests/fixtures/wp-alloc-custom.c (with preprocessing)
+[wp] Running WP plugin...
+[kernel:annot:missing-spec] tests/fixtures/wp-alloc-custom.c:13: Warning:
+  Neither code nor explicit exits and terminates for function my_alloc,
+  generating default clauses. See -generated-spec-* options for more info.
+[kernel:annot:missing-spec] tests/fixtures/wp-alloc-custom.c:18: Warning:
+  Neither code nor explicit exits and terminates for function my_free,
+  generating default clauses. See -generated-spec-* options for more info.
+[wp] Warning: Missing RTE guards
+[wp] tests/fixtures/wp-alloc-custom.c:24: Warning:
+  Unsupported allocates/frees clause
+[wp] tests/fixtures/wp-alloc-custom.c:23: Warning:
+  Unsupported allocates/frees clause
+[wp] 6 goals scheduled
+[wp] [Unknown] typed_use_exits (Qed)
+[wp] [Unknown] typed_use_assigns_normal_part1 (Qed) (Degenerated)
+[wp] [Unknown] typed_use_assigns_normal_part2 (Qed) (Degenerated)
+[wp] [Unknown] typed_use_assigns_exit_part1 (Qed) (Degenerated)
+[wp] [Unknown] typed_use_assigns_exit_part2 (Qed) (Degenerated)
+[wp] Proved goals:    1 / 6
+  Qed:             1
+  Unknown:         5

@@ -1,0 +1,51 @@
+32.1 (Germanium)
+
+Scope set_signed
+[kernel] Parsing tests/fixtures/wp-bitfield-scoped.c (with preprocessing)
+[wp] Running WP plugin...
+[wp] Warning: Missing RTE guards
+[wp] 2 goals scheduled
+[wp] Proved goals:    4 / 4
+  Terminating:     1
+  Unreachable:     1
+  Qed:             2
+
+Scope set_unsigned
+[kernel] Parsing tests/fixtures/wp-bitfield-scoped.c (with preprocessing)
+[wp] Running WP plugin...
+[wp] Warning: Missing RTE guards
+[wp] 2 goals scheduled
+[wp] Proved goals:    4 / 4
+  Terminating:     1
+  Unreachable:     1
+  Qed:             2
+
+Scope set_full
+[kernel] Parsing tests/fixtures/wp-bitfield-scoped.c (with preprocessing)
+[wp] Running WP plugin...
+[wp] Warning: Missing RTE guards
+[wp] 2 goals scheduled
+[wp] Proved goals:    4 / 4
+  Terminating:     1
+  Unreachable:     1
+  Qed:             2
+
+Scope set_other
+[kernel] Parsing tests/fixtures/wp-bitfield-scoped.c (with preprocessing)
+[wp] Running WP plugin...
+[wp] Warning: Missing RTE guards
+[wp] 2 goals scheduled
+[wp] Proved goals:    4 / 4
+  Terminating:     1
+  Unreachable:     1
+  Qed:             2
+
+Exported widths and scoped accesses
+["narrow_signed","CIint",3]
+["narrow_unsigned","CIuint",3]
+["full_width","CIint",32]
+["ordinary","CIint",null]
+["set_signed",["narrow_signed"],["narrow_signed"]]
+["set_unsigned",["narrow_unsigned"],["narrow_unsigned"]]
+["set_full",["full_width"],["full_width"]]
+["set_other",["ordinary"],["ordinary"]]

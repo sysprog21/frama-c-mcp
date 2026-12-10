@@ -11,6 +11,7 @@ use frama_c_mcp::mcp::server::verdicts::{goal_needs_failure_classification, prop
 // the same reason this file came out of tests/unit/server.rs.
 use frama_c_mcp::mcp::server::wpcli::parse_smoke_output;
 use frama_c_mcp::mcp::server::checkgaps::{
+    allocation_clause_gaps,
     check_blocked_reason,
     check_incomplete_items,
     check_variants_summary,
@@ -2265,6 +2266,147 @@ fn wp_message_gaps_classify_and_collapse_repeats() {
     assert_eq!(weakening_model_selectors(Some("Typed+CAST+nat")), ["+cast", "+nat"]);
     assert!(weakening_model_selectors(Some("Typed+nocast+int+float")).is_empty());
     assert!(weakening_model_selectors(None).is_empty());
+}
+
+/// The bit-field and allocation messages, verbatim as WP printed them.
+///
+/// The bit-field text is 34.0 beta's, from tests/fixtures/wp-bitfield.c; 32.1
+/// and 33.0 print nothing for it, so the first case is a 34-only finding. The
+/// allocation texts are 33.0's (and 34's, which repeats them) and the two
+/// clause wordings are 34.0 beta's, from wp-alloc-model.c and wp-alloc-custom.c.
+#[test]
+fn wp_message_gaps_take_the_measured_bitfield_and_allocation_texts() {
+    let message = |text: &str| {
+        json!({"plugin": "wp", "kind": "WARNING", "message": text,
+               "source": {"base": "f.c", "line": 1}})
+    };
+    let bitfield = wp_message_gaps(
+        &[message("Accessing bitfields with Typed model might be unsound.\nPlease refer to WP manual.")],
+        Some("Typed"),
+    );
+    assert_eq!(bitfield.len(), 1, "{bitfield:?}");
+    assert_eq!(bitfield[0]["code"], "WP_UNSOUND_ENCODING");
+
+    for text in [
+        "Allocation, initialization and danglingness not yet implemented\n(\\freeable(p))",
+        "Unsupported allocates/frees clause",
+        "Unsupported frees/allocates clause (skipped)",
+    ] {
+        let gaps = wp_message_gaps(&[message(text)], Some("Typed"));
+        assert_eq!(gaps.len(), 1, "{text}: {gaps:?}");
+        assert_eq!(gaps[0]["code"], "WP_ALLOCATION_UNMODELED", "{text}");
+    }
+
+    // Different features that share a phrase, and the same text from another
+    // plugin, are not this finding.
+    for (plugin, text) in [
+        ("wp", "\\aligned not yet implemented"),
+        ("wp", "Unsupported feature elsewhere"),
+        ("kernel", "Unsupported allocates/frees clause"),
+    ] {
+        let other = json!({"plugin": plugin, "kind": "WARNING", "message": text});
+        assert!(wp_message_gaps(&[other], Some("Typed")).is_empty(), "{plugin}: {text}");
+    }
+    assert!(!gap_guidance(incomplete_code::WP_ALLOCATION_UNMODELED).is_null());
+}
+
+/// Recorded `frama-c -wp -wp-model Typed` output of each diagnostic fixture on
+/// each version measured here, replayed through the CLI message reader and the
+/// classifier. These are the logs the fixtures' header comments describe.
+///
+/// Exercise the batch evidence from Frama-C 32.1, 33.0 and 34.0 beta.
+/// The live MCP fixture exercises the supported 33.0 socket path.
+#[test]
+fn recorded_cli_logs_classify_per_frama_c_version() {
+    let codes = |log: &str| -> Vec<(String, String)> {
+        let messages = frama_c_mcp::mcp::server::wpcli::parse_cli_messages(log);
+        wp_message_gaps(&messages, Some("Typed"))
+            .iter()
+            .map(|gap| {
+                (
+                    gap["code"].as_str().unwrap_or_default().to_string(),
+                    gap["reason"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    };
+    let only = |found: &[(String, String)], code: &str| {
+        found.iter().filter(|(c, _)| c == code).count()
+    };
+
+    // The clean control reports nothing on all three versions.
+    for log in [
+        include_str!("../fixtures/wp-diagnostics/clean-control.32.1.txt"),
+        include_str!("../fixtures/wp-diagnostics/clean-control.33.0.txt"),
+        include_str!("../fixtures/wp-diagnostics/clean-control.34.0-beta.txt"),
+    ] {
+        assert!(codes(log).is_empty(), "{:?}", codes(log));
+    }
+
+    // Bit-field: silent on 33.0, the 34.0 beta warning classifies.
+    assert!(codes(include_str!("../fixtures/wp-diagnostics/bitfield.32.1.txt")).is_empty());
+    assert!(codes(include_str!("../fixtures/wp-diagnostics/bitfield.33.0.txt")).is_empty());
+    let bitfield = codes(include_str!("../fixtures/wp-diagnostics/bitfield.34.0-beta.txt"));
+    assert_eq!(bitfield.len(), 1, "{bitfield:?}");
+    assert_eq!(bitfield[0].0, "WP_UNSOUND_ENCODING");
+    assert!(bitfield[0].1.contains("bitfields"), "{bitfield:?}");
+
+    // Allocation predicates: both versions print the not-yet-implemented
+    // text, and only 34.0 beta adds clause texts.
+    let model32 = codes(include_str!("../fixtures/wp-diagnostics/alloc-model.32.1.txt"));
+    assert!(!model32.is_empty(), "{model32:?}");
+    assert_eq!(model32.len(), only(&model32, "WP_ALLOCATION_UNMODELED"), "{model32:?}");
+    let model33 = codes(include_str!("../fixtures/wp-diagnostics/alloc-model.33.0.txt"));
+    assert_eq!(model33.len(), only(&model33, "WP_ALLOCATION_UNMODELED"), "{model33:?}");
+    assert!(!model33.is_empty(), "{model33:?}");
+    assert!(model33.iter().all(|(_, reason)| !reason.contains("clause")), "{model33:?}");
+    let model34 = codes(include_str!("../fixtures/wp-diagnostics/alloc-model.34.0-beta.txt"));
+    assert_eq!(model34.len(), only(&model34, "WP_ALLOCATION_UNMODELED"), "{model34:?}");
+    assert!(model34.iter().any(|(_, reason)| reason.contains("clause")), "{model34:?}");
+
+    // Explicit custom clauses: silent on 33.0, so the messages alone find
+    // nothing there (allocation_clause_gaps covers that from the property
+    // table); named by 34.0 beta.
+    assert!(codes(include_str!("../fixtures/wp-diagnostics/alloc-custom.32.1.txt")).is_empty());
+    assert!(codes(include_str!("../fixtures/wp-diagnostics/alloc-custom.33.0.txt")).is_empty());
+    let custom34 = codes(include_str!("../fixtures/wp-diagnostics/alloc-custom.34.0-beta.txt"));
+    assert_eq!(custom34.len(), 1, "{custom34:?}");
+    assert_eq!(custom34[0].0, "WP_ALLOCATION_UNMODELED");
+    assert!(custom34[0].1.contains("clause"), "{custom34:?}");
+}
+
+/// The structural entry for an allocates/frees clause WP printed nothing for.
+///
+/// Rows are as Frama-C 33.0's kernel.properties.fetchStatus returned them for
+/// wp-alloc-custom.c: a frees clause shares kind "allocates", the libc carries
+/// its own, and a defined function without a clause has none.
+#[test]
+fn allocation_clause_gaps_read_the_property_table_and_stay_scoped() {
+    let row = |descr: &str, kind: &str, scope: &str, libc: bool| {
+        json!({"kind": kind, "descr": descr, "scope": scope, "status": "considered_valid",
+               "from_libc": libc, "source": {"base": "wp-alloc-custom.c", "line": 9}})
+    };
+    let table = [
+        row("allocates \\result;", "allocates", "#F24", false),
+        row("frees p;", "allocates", "#F30", false),
+        row("assigns \\nothing;", "assigns", "#F33", false),
+        row("allocates \\result;", "allocates", "#F99", true),
+        row("allocates \\nothing;", "allocates", "#F66", false),
+    ];
+
+    let all = allocation_clause_gaps(&table, None);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["code"], "WP_ALLOCATION_UNMODELED");
+    assert_eq!(all[0]["evidence"], "property_table");
+    // The libc row and the assigns row are not counted.
+    assert_eq!(all[0]["clause_count"], json!(3), "{all:?}");
+
+    let scoped = allocation_clause_gaps(&table, Some(&["#F30"]));
+    assert_eq!(scoped[0]["clause_count"], json!(1), "{scoped:?}");
+    assert!(allocation_clause_gaps(&table, Some(&["#F33"])).is_empty());
+
+    let caller = allocation_clause_gaps(&table, Some(&["#F24", "#F30", "#F33"]));
+    assert_eq!(caller[0]["clause_count"], json!(2), "{caller:?}");
 }
 
 /// WP's smoke-test output as the probe reads it, and the gaps built from it.

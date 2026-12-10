@@ -1905,6 +1905,118 @@ async fn wp_messages_that_void_a_proof_block_the_verdict() {
     }
 }
 
+/// The major version of the Frama-C the server will spawn, from the same PATH.
+fn installed_frama_c_major() -> u32 {
+    let output = std::process::Command::new("frama-c").arg("-version").output().unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .split(|c: char| !c.is_ascii_digit())
+        .find_map(|part| part.parse().ok())
+        .expect("frama-c -version printed no number")
+}
+
+/// What check reports for the bit-field and allocation fixtures through the
+/// server, on Frama-C below 34.
+///
+/// 33.0 prints no bit-field warning, so none is classified, and prints WP's
+/// allocation warning for \fresh, \freeable and \allocable; the allocates and
+/// frees clauses themselves are silent there and are caught from the property
+/// table. The clean control carries neither code.
+///
+/// This route is measured on 33.0. The 32.1 and 34.0 beta CLI evidence is
+/// exercised separately in check-gaps.rs.
+#[tokio::test]
+async fn bitfield_and_allocation_diagnostics_per_frama_c_version() {
+    let major = installed_frama_c_major();
+    // Measured on 34.0 beta: this checkout's server cannot run WP there at
+    // all, even for the clean control (WP_NOT_RUN, "expected an AST.Decl marker
+    // like #F26, got \"code:#F22\""). That is a separate incompatibility, so
+    // 34's behaviour is pinned by recorded CLI logs in the unit test
+    // recorded_cli_logs_classify_per_frama_c_version, and this test asserts
+    // the server route only where the server works.
+    if major >= 34 {
+        eprintln!("skipped: the server route does not run WP on Frama-C {major}");
+        return;
+    }
+    let codes_of = |result: &Value| -> Vec<(String, String)> {
+        result["incomplete"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        (
+                            item["code"].as_str().unwrap_or_default().to_string(),
+                            item["evidence"].as_str().unwrap_or("message").to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let run = |file: &'static str, function: Option<&'static str>| async move {
+        let fixture = workspace_path(&format!("tests/fixtures/{file}"));
+        let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+        // WP alone and without RTE guards, which is how the measurements were
+        // taken: the default adds pointer guards that time out on these
+        // fixtures and an EVA run that wants a main.
+        let mut args = json!({
+            "files": [fixture.to_str().unwrap()],
+            "timeout": 5,
+            "rte": false,
+            "want": ["wp"],
+        });
+        if let Some(function) = function {
+            args["function"] = json!(function);
+        }
+        let result = call_tool_json(&client, "check", args).await.unwrap();
+        let _ = client.cancel().await;
+        result
+    };
+    let has = |codes: &[(String, String)], code: &str, evidence: Option<&str>| {
+        codes
+            .iter()
+            .any(|(c, e)| c == code && evidence.is_none_or(|want| e == want))
+    };
+
+    let control = run("wp-clean-control.c", None).await;
+    let control_codes = codes_of(&control);
+    // Leaving EVA out and loading without RTE are the expected gaps.
+    // VALID_UNDER_HYP is the function's own requires, which no caller in the
+    // file discharges; it is how check treats any contract with a requires and
+    // has nothing to do with the diagnostics under test. Nothing else may
+    // appear, and in particular neither WP message code.
+    assert!(
+        control_codes.iter().all(|(code, _)| matches!(
+            code.as_str(),
+            "EVA_NOT_REQUESTED" | "RTE_DISABLED" | "VALID_UNDER_HYP"
+        )),
+        "{control:?}"
+    );
+
+    let bitfield = run("wp-bitfield.c", None).await;
+    let bitfield_codes = codes_of(&bitfield);
+    // 33.0 prints no bit-field warning, so none is classified, and that
+    // absence is not evidence that WP models the access.
+    assert!(!has(&bitfield_codes, "WP_UNSOUND_ENCODING", None), "{bitfield:?}");
+
+    let model = run("wp-alloc-model.c", None).await;
+    assert!(has(&codes_of(&model), "WP_ALLOCATION_UNMODELED", None), "{model:?}");
+
+    // Silent on 33.0, so the only evidence is the property table's.
+    let custom = run("wp-alloc-custom.c", None).await;
+    assert!(
+        has(&codes_of(&custom), "WP_ALLOCATION_UNMODELED", Some("property_table")),
+        "{custom:?}"
+    );
+
+    // A scoped caller proof also depends on its direct callees' clauses.
+    let scoped = run("wp-alloc-custom.c", Some("use")).await;
+    let clauses = scoped["incomplete"].as_array().unwrap().iter()
+        .find(|gap| gap["code"] == "WP_ALLOCATION_UNMODELED" && gap["evidence"] == "property_table")
+        .unwrap_or_else(|| panic!("no allocation evidence: {scoped:?}"));
+    assert_eq!(clauses["clause_count"], 2, "{clauses:?}");
+}
+
 /// An `axiomatic` block injects, and its axioms are owned rather than hidden.
 ///
 /// The block form used to come back as "ACSL syntax error in global

@@ -347,6 +347,8 @@ pub struct ProgramFactInputs<'a> {
     /// The proof run's effective_wp_config, so the mutants are proved under
     /// the model and provers of the proof they are compared with.
     pub wp_config: &'a serde_json::Value,
+    /// Audit allocation clauses after a successful WP step.
+    pub audit_allocation: bool,
 }
 
 /// What program_facts hands back to check.
@@ -3011,7 +3013,7 @@ impl FramaCMcpServer {
 
     /// What check learns about the program rather than about the proof run:
     /// SV-COMP harness encoding, thread creation, pinned properties, contract
-    /// mutants and the recursive logic WP will assume.
+    /// mutants, recursive logic assumptions and allocation clauses.
     ///
     /// One step because they share an input and a position. Each reads the
     /// program as the run left it, after every analysis, and the pins and the
@@ -3023,6 +3025,7 @@ impl FramaCMcpServer {
             mutants,
             function,
             wp_config,
+            audit_allocation,
         } = input;
         let pins = pins.filter(|pins| !pins.is_empty());
         let (harness, threads) = {
@@ -3070,11 +3073,58 @@ impl FramaCMcpServer {
             serde_json::Value::Null
         };
         gaps.extend(contract_mutant_gaps(&mutant_probe));
+        // Keep the recursive logic query before the allocation property reload.
+        let assumed_definitions = self.assumed_definitions_payload().await;
+        if audit_allocation {
+            match self.allocation_clause_evidence(function).await {
+                Ok(allocation) => gaps.extend(allocation),
+                Err(error) => gaps.push(allocation_evidence_unavailable(error.to_string())),
+            }
+        }
         ProgramFacts {
             gaps,
             mutant_probe,
-            assumed_definitions: self.assumed_definitions_payload().await,
+            assumed_definitions,
         }
+    }
+
+    /// Inspect the allocation clauses of the selected functions and direct
+    /// callees. This evidence is needed when WP drops a clause silently.
+    async fn allocation_clause_evidence(
+        &self,
+        function: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, McpError> {
+        let client = self.require_client().await?;
+        let properties = reload_fetch(
+            &client,
+            "kernel.properties.reloadStatus",
+            "kernel.properties.fetchStatus",
+        ).await?;
+        let gaps = allocation_clause_gaps(&properties, None);
+        let Some(function) = function.filter(|_| !gaps.is_empty()) else {
+            return Ok(gaps);
+        };
+
+        let context = client.get("plugins.ast-utils.getContractContext", json!(function))
+            .await.map_err(McpError::from)?;
+        let callees = context["callees"].as_array().ok_or_else(|| {
+            McpError::internal_error("ast-utils did not return the selected function's callees", None)
+        })?;
+        let names = callees.iter().filter_map(|callee| callee["function"].as_str());
+        let state = self.state.read().await;
+        let names = std::iter::once(function).chain(names).collect::<Vec<_>>();
+        let markers = names.iter()
+            .filter_map(|name| state.resolve_function(name))
+            .map(|info| info.declaration.as_str())
+            .filter(|marker| !marker.is_empty())
+            .collect::<Vec<_>>();
+        let mut gaps = allocation_clause_gaps(&properties, Some(&markers));
+        if context["callee_resolution_complete"] != true || markers.len() != names.len() {
+            gaps.push(allocation_evidence_unavailable(
+                "Some call targets lack a declaration in the selected scope and the program states allocation clauses.",
+            ));
+        }
+        Ok(gaps)
     }
 
     /// PINNED_PROPERTY_* for check's pins, against the property table as it
@@ -3367,6 +3417,7 @@ impl FramaCMcpServer {
                 mutants: params.mutants == Some(true),
                 function: params.function.as_deref(),
                 wp_config: &wp["effective_wp_config"],
+                audit_allocation: wanted.wp && !check_step_failed(&wp),
             })
             .await;
         incomplete.extend(gaps);

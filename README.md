@@ -712,7 +712,9 @@ payload contract and the change rule. The full set:
 | `WP_ANNOTATION_SKIPPED` | WP discarded an annotation it does not support, a statement contract or a statement-level invariant, while the goals around it still report valid |
 | `RTE_GUARANTEED` | Frama-C settled a generated runtime-error assertion as false if reached before WP scheduled its goals |
 | `RTE_DIAGNOSTICS_UNAVAILABLE` | The proof run could not read the runtime-error diagnostics for its selected scope |
-| `WP_UNSOUND_ENCODING` | WP warned that its encoding can prove false properties here: union access across members, or a logic function interpreted as reading nothing |
+| `WP_UNSOUND_ENCODING` | WP warned that its encoding can prove false properties here: union access across members, a bit-field access (Frama-C 34 only, which is the first to warn), or a logic function interpreted as reading nothing |
+| `WP_ALLOCATION_UNMODELED` | WP does not model allocation for this program: it printed that allocation, initialization and danglingness are not implemented (`\fresh`, `\freeable`, `\allocable`), or that an `allocates`/`frees` clause is unsupported, or, on versions that drop an explicit clause silently, the property table holds one WP made no goal for (`evidence: "property_table"`) |
+| `WP_ALLOCATION_EVIDENCE_UNAVAILABLE` | The property table or the scoped call targets were unavailable for auditing allocation clauses |
 | `GENERATED_CALLEE_SPEC` | A callee with neither code nor specification got a contract the kernel invented, which every caller's proof rests on |
 | `WP_WEAKENED_MODEL` | The run's memory model used a selector that departs from C semantics: `+cast` (unsafe pointer casts), `+nat` (unbounded integers) or `+real` (exact reals) |
 | `SMOKE_TEST_FAILED` | Smoke tests were requested and WP proved a smoke goal, so something in scope is unreachable or contradictory and the goals around it prove for the wrong reason |

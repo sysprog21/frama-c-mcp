@@ -1,0 +1,17 @@
+[kernel] Parsing tests/fixtures/wp-bitfield.c (with preprocessing)
+[wp] Running WP plugin...
+[wp] Warning: Missing RTE guards
+[wp:unsupported:bitfield] tests/fixtures/wp-bitfield.c:17: Warning:
+  Accessing bitfields with Typed model might be unsound.
+  Please refer to WP manual.
+[wp:unsupported:bitfield] tests/fixtures/wp-bitfield.c:18: Warning:
+  Accessing bitfields with Typed model might be unsound.
+  Please refer to WP manual.
+[wp:unsupported:bitfield] tests/fixtures/wp-bitfield.c:22: Warning:
+  Accessing bitfields with Typed model might be unsound.
+  Please refer to WP manual.
+[wp] 2 goals scheduled
+[wp] Proved goals:    4 / 4
+  Terminating:     1
+  Unreachable:     1
+  Qed:             2
