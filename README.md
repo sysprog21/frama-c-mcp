@@ -414,7 +414,21 @@ checks that every pointer formed points into an object or one past it
 obligations for it to add to, so it does nothing.
 Without it, `base + off` computed before a NULL test proves. It is off by
 default because idioms such as `container_of` form such pointers on purpose. A
-receipt made under it names the setting in its load identity.
+receipt made under it names the setting in its load identity; an explicit
+`rte_pointer: false` is the unset load, with the same identity and digest.
+
+Because the default leaves pointer formation unchecked, `check` and `run_wp`
+(sandbox runs included) report it in a top-level `rte_coverage` object:
+`pointer_formation.enabled` is `false`, with a note and the settings that enable
+it, unless the load has both `rte` and `rte_pointer`. It is deliberately not an
+`incomplete[]` entry and not part of the hashed WP config, so enabling nothing
+changes no verdict and no receipt digest. A pointer formed and never dereferenced
+is covered only when it is on. It was measured not to be on by default: the
+`pointer_value` goals it adds go open on `base + off` formed before its bound
+test, in `tests/fixtures/pointer-formation.c` and `pointer-formed-unread.c`, both
+of which prove completely without it. Its goals are classified `rte_pointer`.
+Reserve the nested assertion label `rte: pointer_value:` for Frama-C. WP
+exports that user label with the same name and goal ID shape as a generated guard.
 
 `builtin_models` is optional, and false when unset: set it to `true`, on the
 profile or on `reload_project` and `check`, to force-include this server's

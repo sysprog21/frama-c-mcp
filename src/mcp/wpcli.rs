@@ -223,6 +223,9 @@ impl FramaCMcpServer {
                 "files": files,
                 "smoke": smoke,
             },
+            "rte_coverage": crate::mcp::server::rte_coverage(
+                rte_enabled && project_options.pointer_rte(),
+            ),
             "wp_timeout_triage": timeout_triage,
             "failure_kind": wp_failure_kind_from_tasks(
                 &json!(attempts),

@@ -2331,6 +2331,9 @@ impl FramaCMcpServer {
         let mut payload = json!({
             "schema": CHECK_SCHEMA,
             "verdict": "incomplete",
+
+            // Nothing was analyzed, so no pointer formation was checked.
+            "rte_coverage": crate::mcp::server::rte_coverage(false),
             "incomplete_guidance": incomplete_guidance(&incomplete),
             "incomplete": incomplete,
 
@@ -3401,9 +3404,16 @@ impl FramaCMcpServer {
         let summarize = !params.detail.unwrap_or_default().is_full();
         let (reported_goals, reported_alarms) = reported_arrays(summarize, wp_goals, eva_alarms);
 
+        // Taken from the run that produced the goals, never from the session's
+        // current load: a null wp (not asked for, or failed) checked nothing.
+        let rte_coverage = wp
+            .get("rte_coverage")
+            .cloned()
+            .unwrap_or_else(|| crate::mcp::server::rte_coverage(false));
         let mut payload = json!({
             "schema": CHECK_SCHEMA,
             "verdict": verdict,
+            "rte_coverage": rte_coverage,
             "incomplete_guidance": incomplete_guidance(&incomplete),
             "incomplete": incomplete,
 

@@ -1336,6 +1336,30 @@ pub struct WpRunResponse<'a> {
     pub host_load: crate::mcp::server::wpclass::HostLoad,
 }
 
+/// What this run's runtime-error obligations did and did not include for
+/// pointer formation.
+///
+/// Reported beside the result and never as an incomplete[] entry or inside the
+/// hashed config. Pointer formation is off by default so that container_of and
+/// similar idioms, and every existing clean proof and receipt digest, are
+/// unchanged; but "proved" then says nothing about a pointer formed outside its
+/// object and never dereferenced, so the absence has to be readable where the
+/// verdict is. A gap would turn every clean proof incomplete, and a config
+/// field would change every receipt digest, so it is a sibling field.
+pub fn rte_coverage(pointer_rte: bool) -> serde_json::Value {
+    if pointer_rte {
+        json!({"pointer_formation": {"enabled": true, "option": POINTER_RTE_OPTION}})
+    } else {
+        json!({"pointer_formation": {
+            "enabled": false,
+            "note": "Pointers formed but not dereferenced (for instance base + off before its \
+                     bound test) are not checked, so a proved verdict does not cover them. \
+                     Load with rte: true and rte_pointer: true to generate those obligations.",
+            "enable_with": {"rte": true, "rte_pointer": true},
+        }})
+    }
+}
+
 pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
     let WpRunResponse {
         tasks,
@@ -1475,6 +1499,7 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
                 object.insert("measurement".to_string(), measurement.to_json());
             }
             object.insert("host_load".to_string(), host_load);
+            object.insert("rte_coverage".to_string(), rte_coverage(rte_enabled && pointer_rte));
             object.insert("wp_timeout_triage".to_string(), timeout_triage);
             object.insert("failure_kind".to_string(), json!(failure_kind));
             if let Some(report) = proofread_report {
@@ -1489,6 +1514,7 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
                 "frama_c_options": frama_c_options,
                 "frama_c_protocol": frama_c_protocol,
                 "host_load": host_load,
+                "rte_coverage": rte_coverage(rte_enabled && pointer_rte),
                 "wp_timeout_triage": timeout_triage,
                 "failure_kind": failure_kind,
             });
@@ -3824,9 +3850,17 @@ impl FramaCMcpServer {
                     // checks. The isolated retry has no loaded project to
                     // inherit that setting from, so describe the sandbox's
                     // actual mode explicitly.
-                    project_options: ProjectLoadOptions {
-                        rte: true,
-                        ..ProjectLoadOptions::default()
+                    // The sandbox's recorded unsigned and pointer switches
+                    // travel too, or the retry proves under different guards
+                    // than the sandbox process.
+                    project_options: {
+                        let rte = metadata.rte;
+                        ProjectLoadOptions {
+                            rte: true,
+                            unsigned_rte_skipped: !rte.unsigned,
+                            pointer_rte_requested: rte.pointer,
+                            ..ProjectLoadOptions::default()
+                        }
                     },
                     rte_enabled: true,
                     functions: target_names,

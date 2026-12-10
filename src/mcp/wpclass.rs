@@ -26,6 +26,11 @@ pub fn classify_wp_goal(goal: &serde_json::Value) -> (String, Option<String>) {
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     let name_lc = name.to_ascii_lowercase();
+    let goal_id = if name.is_empty() {
+        super::wp_goal_identity(goal).unwrap_or_default()
+    } else {
+        name
+    };
 
     // RTE class (obligation automatically inserted by WP; the name contains
     // feature keywords)
@@ -52,6 +57,9 @@ pub fn classify_wp_goal(goal: &serde_json::Value) -> (String, Option<String>) {
         || name_lc.contains("initialization")
         || name_lc.contains("dangling")
         || name_lc.contains("pointer_validity")
+        || name_lc.starts_with("assertion 'rte,pointer_value'")
+        || name_lc == "rte,pointer_value"
+        || pointer_value_goal_id(goal_id)
     {
         return ("rte_pointer".into(), None);
     }
@@ -72,6 +80,23 @@ pub fn classify_wp_goal(goal: &serde_json::Value) -> (String, Option<String>) {
     // Default spec (Pre / Post / Assigns / Invariant, etc., if hash_label is
     // not noted)
     ("spec".into(), None)
+}
+
+/// WP's generated pointer guard ID, including renumbered and split goals.
+fn pointer_value_goal_id(id: &str) -> bool {
+    if !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+        return false;
+    }
+    let Some((_, suffix)) = id.rsplit_once("_assert_rte_pointer_value") else {
+        return false;
+    };
+    suffix.is_empty()
+        || suffix.strip_prefix('_').is_some_and(|suffix| {
+            suffix.split('_').all(|part| {
+                let digits = part.strip_prefix("part").unwrap_or(part);
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
 }
 
 /// Which failure this is, and what to write about it.

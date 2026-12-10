@@ -687,6 +687,29 @@ fn classify_rte_pointer() {
 }
 
 #[test]
+fn classify_pointer_value_goals_as_rte_pointer() {
+    // The names -warn-invalid-pointer produces on Frama-C 33, in both spellings.
+    for name in ["typed_f_assert_rte_pointer_value", "Assertion 'rte,pointer_value'"] {
+        let (kind, _) = classify_wp_goal(&json!({"name": name}));
+        assert_eq!(kind, "rte_pointer", "{name}");
+    }
+    let split = json!({"wpo": "typed_f_assert_rte_pointer_value_2_part1"});
+    assert_eq!(classify_wp_goal(&split).0, "rte_pointer");
+    let assertion = json!({
+        "name": "Assertion 'rte_pointer_value'",
+        "wpo": "typed_f_assert_rte_pointer_value",
+    });
+    assert_eq!(classify_wp_goal(&assertion).0, "user_assert");
+    for name in ["pointer_value", "assert_rte_pointer_value"] {
+        let goal = json!({
+            "name": format!("Post-condition '{name}'"),
+            "wpo": format!("typed_f_ensures_{name}"),
+        });
+        assert_eq!(classify_wp_goal(&goal).0, "spec", "{goal}");
+    }
+}
+
+#[test]
 fn classify_rte_shift() {
     let g = json!({"name": "shift overflow"});
     let (kind, _) = classify_wp_goal(&g);

@@ -38,3 +38,13 @@ How to read this:
 - Frama-C exits 0 even with goals left unproved, so compare the two halves of `Proved goals` rather than trusting the exit status.
 - Measure with `-wp-cache none`. WP's default cache mode replays earlier verdicts, and the `(Cached)` word it prints is not a reliable sign of which verdicts were replayed.
 - A fully proved run proves the generated obligations for the ACSL and `-wp-rte` configuration that ran; it does not prove omitted requirements, and it does not rule out a vacuous contract: run smoke tests before calling it verified.
+
+## Pointer formation
+
+Read `rte_coverage.pointer_formation.enabled` before describing the RTE
+scope of a WP run. Enable `rte: true` and `rte_pointer: true` at project load to ask WP for
+obligations on pointer values formed without dereferencing them. The
+coverage field records the guard setting. Inspect each goal's status before
+claiming it was proved. Typed WP can leave a callback's
+`\valid_function` obligation unresolved, even when the function only
+loads and returns the callback.

@@ -3771,6 +3771,12 @@ fn pointer_formation_checks_travel_with_the_load() {
     let identity = |o: &ProjectLoadOptions| frama_c_mcp::mcp::server::receipt::project_load_identity(o);
     assert_eq!(identity(&plain), identity(&ProjectLoadOptions { rte: true, ..Default::default() }));
     assert_ne!(identity(&plain), identity(&asked));
+
+    // Coverage is a sibling of the hashed config, never inside it.
+    assert_eq!(wp_response(WpRun { tasks: json!({}), report: None, goals: None })["rte_coverage"]["pointer_formation"]["enabled"], false);
+    assert_eq!(frama_c_mcp::mcp::server::rte_coverage(true)["pointer_formation"]["enabled"], true);
+    let response = wp_response(WpRun { tasks: json!({}), report: None, goals: None });
+    assert!(response["effective_wp_config"].get("rte_coverage").is_none());
 }
 
 // A step budget reaches the reproducing command line and the effective config

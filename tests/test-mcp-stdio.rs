@@ -9001,6 +9001,7 @@ async fn check_returns_one_field_set_on_both_paths() {
         "proof_receipt",
         "recommended_next_call",
         "reload",
+        "rte_coverage",
         "schema",
         "temporary_source_dir",
         "verdict",
@@ -12832,6 +12833,100 @@ async fn rte_pointer_checks_pointers_formed_before_their_bound_test() {
     let _ = client.cancel().await;
 }
 
+/// Frama-C 33 generates a validity obligation for a loaded callback. The
+/// Typed model leaves it open, even though the code only returns the pointer.
+#[tokio::test]
+async fn a_function_pointer_formation_goal_is_left_open() {
+    let fixture = workspace_path("tests/fixtures/pointer-function-value.c");
+    let client = spawn_mcp_client("").await;
+    let result = call_tool_json(&client, "check", json!({
+        "files": [fixture.to_str().unwrap()],
+        "function": "load_callback",
+        "rte_pointer": true,
+        "want": ["wp"],
+        "detail": "full",
+        "timeout": 2,
+    })).await.unwrap();
+    assert_eq!(result["rte_coverage"]["pointer_formation"]["enabled"], true, "{result:?}");
+    let goal = result["wp_goals"].as_array().unwrap().iter()
+        .find(|goal| goal["wpo"].as_str().is_some_and(|name| name.contains("pointer_value")))
+        .unwrap_or_else(|| panic!("missing function-pointer obligation: {result:?}"));
+    assert_eq!(goal["goal_kind"], "rte_pointer", "{goal:?}");
+    assert_ne!(goal["status"], "valid", "{goal:?}");
+    assert!(incomplete_codes(&result).contains(&"GOAL_NOT_VALID".to_owned()), "{result:?}");
+    let _ = client.cancel().await;
+}
+
+/// Pointer formation stays opt-in, so a clean proof cannot be read as covering
+/// it unless the response says so: check and run_wp both carry the coverage,
+/// an explicit false is the unset load (same identity), and a pointer that is
+/// formed and never dereferenced is only caught, and classified rte_pointer,
+/// when asked for.
+#[tokio::test]
+async fn pointer_formation_coverage_is_explicit_and_default_identity_is_kept() {
+    let fixture = workspace_path("tests/fixtures/pointer-formed-unread.c");
+    let client = spawn_mcp_client_in_dir("", None).await;
+    let run = |extra: Value| {
+        let client = &client;
+        let file = fixture.to_str().unwrap().to_string();
+        async move {
+            let mut args = json!({"files": [file], "want": ["wp"], "timeout": 2, "detail": "full"});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            call_tool_json(client, "check", args).await.unwrap()
+        }
+    };
+    let coverage = |payload: &Value| payload["rte_coverage"]["pointer_formation"]["enabled"].clone();
+
+    let default = run(json!({})).await;
+    assert_eq!(coverage(&default), false, "{default:?}");
+    assert_eq!(default["wp"]["rte_coverage"]["pointer_formation"]["enabled"], false, "{default:?}");
+    assert!(!incomplete_codes(&default).iter().any(|c| c == "GOAL_NOT_VALID"), "{default:?}");
+
+    let explicit_false = run(json!({"rte_pointer": false})).await;
+    assert_eq!(coverage(&explicit_false), false, "{explicit_false:?}");
+    assert_eq!(incomplete_codes(&default), incomplete_codes(&explicit_false));
+    assert_eq!(
+        default["proof_receipt"]["subject"]["project_load"],
+        explicit_false["proof_receipt"]["subject"]["project_load"],
+        "explicit false must be the same load identity as unset"
+    );
+    assert_eq!(
+        default["proof_receipt"]["subject"]["wp_config"],
+        explicit_false["proof_receipt"]["subject"]["wp_config"]
+    );
+
+    let asked = run(json!({"rte_pointer": true})).await;
+    assert_eq!(coverage(&asked), true, "{asked:?}");
+    assert_eq!(asked["wp"]["rte_coverage"]["pointer_formation"]["enabled"], true, "{asked:?}");
+    assert_eq!(asked["verdict"], "incomplete", "{asked:?}");
+    let goals = asked["wp_goals"].as_array().expect("full goal list");
+    let pointer_goal = goals
+        .iter()
+        .find(|g| g.to_string().contains("pointer_value"))
+        .unwrap_or_else(|| panic!("no pointer_value goal: {asked:?}"));
+    assert_eq!(pointer_goal["goal_kind"], "rte_pointer", "{pointer_goal}");
+    assert_ne!(pointer_goal["status"], "valid", "{pointer_goal}");
+
+    // The isolated CLI route (plural provers) carries the option too.
+    let isolated = run(json!({"rte_pointer": true, "provers": ["alt-ergo"]})).await;
+    assert_eq!(isolated["verdict"], "incomplete", "isolated route lost the option: {isolated:?}");
+    assert_eq!(coverage(&isolated), true, "{isolated:?}");
+
+    // run_wp reports it directly, for the session load.
+    let direct = call_tool_json(&client, "run_wp", json!({"timeout": 2})).await.unwrap();
+    assert_eq!(direct["rte_coverage"]["pointer_formation"]["enabled"], true, "{direct:?}");
+    let _ = client.cancel().await;
+
+    let client = spawn_mcp_client_in_dir("", None).await;
+    call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()]})).await.unwrap();
+    let direct = call_tool_json(&client, "run_wp", json!({"timeout": 2})).await.unwrap();
+    assert_eq!(direct["rte_coverage"]["pointer_formation"]["enabled"], false, "{direct:?}");
+    assert!(!direct["frama_c_options"].to_string().contains("-warn-invalid-pointer"), "{direct:?}");
+    let _ = client.cancel().await;
+}
+
 /// EVA analyzes one function of two here and reports counter in {1}; a verdict
 /// without a gap would be about a program that never runs its thread.
 #[tokio::test]
@@ -13206,6 +13301,7 @@ async fn a_sandbox_inherits_the_projects_pointer_checks() {
         "{:?}",
         run["frama_c_options"]
     );
+    assert_eq!(run["rte_coverage"]["pointer_formation"]["enabled"], true, "{run:?}");
     let goals = call_tool_json(&client, "get_wp_goals", json!({"function": &sandbox})).await.unwrap();
     assert!(
         goals.as_array().expect("goal array").iter().any(|g| {
