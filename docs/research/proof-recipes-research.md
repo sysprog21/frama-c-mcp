@@ -82,13 +82,25 @@ happened in the replay done for step 1, and it is this author's measurement,
 not an ActoRT result: the sched-pop pop run through the socket with
 `-@terminates` gave 87 goals with three alt-ergo timeouts, against the ledger's
 native 80 of 80 (`proof-ledger.md`, sched-pop row). Nothing in the MCP result
-said why the two differ. The sources of the difference were not isolated; they
-include provers (alt-ergo alone against alt-ergo and z3), and the settings
-above.
+said why the two differ. The cause was then measured (Frama-C 33.0, cache off, scheduler-pop pop run,
+`-@terminates`): the same socket run with `rte_unsigned: false` gave 80 goals,
+80 valid, matching the native gate. The socket run gave 87 because this server
+turns on unsigned-wraparound checks whenever RTE is on, and ActoRT's `COMMON`
+leaves them at Frama-C's default of off. Provers were not the cause (alt-ergo
+and `alt-ergo,z3` both gave 87, 84 valid, 3 timeouts), and neither was
+`-no-warn-unaligned-pointer` (the native run gives 80 of 80 with and without
+it). So a native argument vector says nothing about unsigned checks, and the
+interpreter must treat the absence of `-warn-unsigned-overflow` as a setting.
 
 Whether the live socket can set each missing option is unmeasured. The kernel
 server exposes parameter setters; which of the options has one on Frama-C 32.1
 and 33.0 is a refinement-stage measurement from `-server-doc`.
+
+Several provers are available on the socket: the singular `prover` argument
+takes a comma-separated list and the server toggles each prover
+(`apply_prover_selection`). Only the plural `provers` list takes the isolated
+route. An earlier draft of this report and of the architecture said the socket
+supports one prover; that was wrong.
 
 The isolated CLI route builds its arguments from supported fields and runs one
 command per prover (`wpcli.rs`). It has no arbitrary-argument input, and its
