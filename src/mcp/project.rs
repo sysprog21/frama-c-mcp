@@ -601,7 +601,6 @@ impl FramaCMcpServer {
 
         let (requested_files, project_options) =
             Self::requested_load(&mut params, profile.as_ref())?;
-        let rte = project_options.rte;
 
         // Serialized with run_wp on the main instance: the steps below read the
         // live instance (marker snapshot) and ensure_main_spawned can respawn
@@ -626,6 +625,26 @@ impl FramaCMcpServer {
             ));
         }
 
+        self.load_project_locked(requested_files, project_options, params.detail, profile_used)
+            .await
+    }
+
+    /// The load itself, from the marker snapshot to the response.
+    ///
+    /// Split from reload_project so a caller that already holds main_wp_lock
+    /// and then main_eva_lock can load without taking either again: both are
+    /// plain mutexes, and the tool method takes them in that order before it
+    /// gets here. The caller owns the locks, the project-lock check made under
+    /// them, and the profile resolution; everything below acts on the live
+    /// instance and assumes nothing else is.
+    pub(super) async fn load_project_locked(
+        &self,
+        requested_files: Option<Vec<String>>,
+        project_options: ProjectLoadOptions,
+        detail: Option<Detail>,
+        profile_used: Option<serde_json::Value>,
+    ) -> Result<CallToolResult, McpError> {
+        let rte = project_options.rte;
         let previous_markers = {
             let client = self.client.lock().await.clone();
             match client {
@@ -743,7 +762,7 @@ impl FramaCMcpServer {
         // and the same ones on the next run of the same reload.
         //
         // The sample size depends on detail; see stale_marker_sample_size.
-        let stale_marker_sample = stale_marker_sample_size(params.detail);
+        let stale_marker_sample = stale_marker_sample_size(detail);
         let stale_marker_values = stale_markers
             .values()
             .take(stale_marker_sample)
@@ -760,7 +779,7 @@ impl FramaCMcpServer {
         // Summarised unless asked otherwise: see the note on
         // ReloadProjectParams::detail. The shape stays an array of objects
         // carrying "name", which is what callers and tests index by.
-        let detail = params.detail.unwrap_or_default();
+        let detail = detail.unwrap_or_default();
         let entries = if detail.is_full() {
             entries
         } else {

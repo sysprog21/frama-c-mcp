@@ -4455,6 +4455,24 @@ impl FramaCMcpServer {
         // the handler was read before that wait.
         self.refuse_run_wp_while_project_locked().await?;
 
+        self.run_wp_locked(params, requested_provers, profile_applied)
+            .await
+    }
+
+    /// The transaction of a main-instance run_wp, from the entry state to the
+    /// response.
+    ///
+    /// Split from run_wp so a caller that already holds main_wp_lock can run the
+    /// same proof without taking it again: the mutex is not reentrant, and
+    /// run_wp resolves a profile and refuses the project lock before it gets
+    /// here. The caller holds main_wp_lock for the whole call, which is what
+    /// the comment above the lock in run_wp says the transaction needs.
+    pub(super) async fn run_wp_locked(
+        &self,
+        params: RunWpParams,
+        requested_provers: Option<Vec<String>>,
+        profile_applied: Option<AppliedProfile>,
+    ) -> Result<CallToolResult, McpError> {
         // Recorded, not enforced. Frama-C aborts on SOME memory model changes
         // within one process and not others: Typed+cast to Typed+nocast is
         // routine and the suite depends on it, while Bytes to Typed+cast comes
