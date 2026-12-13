@@ -2747,6 +2747,7 @@ impl FramaCMcpServer {
                         rte,
                         model: probe_model,
                         functions,
+                        dead_call: true,
                         run: &response["effective_wp_config"],
                     },
                 )

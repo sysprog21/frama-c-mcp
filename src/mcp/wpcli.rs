@@ -342,6 +342,7 @@ impl FramaCMcpServer {
                     rte: rte_enabled,
                     model: params.model.as_deref(),
                     functions: &functions,
+                    dead_call: true,
                     run: &response["effective_wp_config"],
                 },
             )
@@ -1201,6 +1202,12 @@ pub struct SmokeProbeRequest<'a> {
     pub model: Option<&'a str>,
     pub functions: &'a [String],
 
+    /// Whether WP also generates smoke goals for calls that cannot return.
+    /// True is WP's default and what every caller but a recipe run wants; false
+    /// passes -wp-no-smoke-dead-call, which a native gate may use to leave out
+    /// the dead-call goals so that only unreachable code is counted.
+    pub dead_call: bool,
+
     /// The proof run's effective_wp_config, which the probe reads its provers,
     /// timeout and parallelism off.
     pub run: &'a serde_json::Value,
@@ -1223,6 +1230,7 @@ pub async fn run_wp_smoke_probe(
         rte,
         model,
         functions,
+        dead_call,
         run,
     } = probe;
 
@@ -1272,6 +1280,9 @@ pub async fn run_wp_smoke_probe(
         "-wp-timeout".to_string(),
         timeout.unwrap_or(10).to_string(),
     ]);
+    if !dead_call {
+        args.push("-wp-no-smoke-dead-call".to_string());
+    }
     if let Some(par) = par {
         args.extend(["-wp-par".to_string(), par.to_string()]);
     }

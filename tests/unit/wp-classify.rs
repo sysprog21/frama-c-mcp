@@ -3348,6 +3348,7 @@ async fn a_smoke_probe_does_not_forward_the_property_filter() {
             rte: true,
             model: None,
             functions: &["target".to_string()],
+            dead_call: true,
             run: &json!({}),
         },
     )
@@ -3378,6 +3379,38 @@ async fn a_smoke_probe_does_not_forward_the_property_filter() {
                 .is_some_and(|args| args.iter().any(|arg| arg == flag)),
             "{flag} is absent: {probe:?}"
         );
+    }
+}
+
+/// The dead-call switch reaches the smoke probe's argv only when it is off.
+///
+/// On is WP's default and every existing caller passes it, so the flag must be
+/// absent then: adding it unasked would drop goals from checks that never
+/// chose to lose them. Off passes -wp-no-smoke-dead-call, the option a native
+/// gate uses so that only unreachable code is counted.
+#[tokio::test]
+async fn a_smoke_probe_drops_dead_call_goals_only_when_asked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fake = write_executable(dir.path(), "#!/bin/sh\nexit 0\n");
+    let options = frama_c_mcp::mcp::server::ProjectLoadOptions::default();
+    for (dead_call, expect_flag) in [(true, false), (false, true)] {
+        let probe = frama_c_mcp::mcp::server::wpcli::run_wp_smoke_probe(
+            &fake,
+            frama_c_mcp::mcp::server::wpcli::SmokeProbeRequest {
+                files: &["a.c".to_string()],
+                project_options: &options,
+                rte: false,
+                model: None,
+                functions: &["target".to_string()],
+                dead_call,
+                run: &json!({}),
+            },
+        )
+        .await;
+        let has_flag = probe["command"]
+            .as_array()
+            .is_some_and(|args| args.iter().any(|arg| arg == "-wp-no-smoke-dead-call"));
+        assert_eq!(has_flag, expect_flag, "dead_call {dead_call}: {probe:?}");
     }
 }
 
