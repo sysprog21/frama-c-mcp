@@ -29,7 +29,7 @@ fn a_native_vector_becomes_settings_and_names_what_it_could_not_apply() {
     let s = &out.settings;
     assert_eq!(s.machdep.as_deref(), Some("gcc_x86_32"));
     assert!(s.rte && s.smoke && s.smoke_dead_call);
-    assert_eq!(s.provers, ["z3"], "the last -wp-prover wins");
+    assert_eq!(s.provers, ["alt-ergo", "z3", "z3"]);
     assert_eq!(s.timeout, Some(5));
     assert_eq!(s.model.as_deref(), Some("Typed+cast"));
     assert_eq!(s.prop.as_deref(), Some("-@terminates"));
@@ -44,7 +44,7 @@ fn a_native_vector_becomes_settings_and_names_what_it_could_not_apply() {
         .filter(|sp| sp.tokens.first().is_some_and(|t| t == "-wp-prover"))
         .map(|sp| &sp.kind)
         .collect();
-    assert_eq!(prover_kinds, [&SpanKind::Superseded, &SpanKind::Applied]);
+    assert_eq!(prover_kinds, [&SpanKind::Applied, &SpanKind::Applied]);
 
     let unreproduced: Vec<Vec<String>> = out.unreproduced().iter().map(|sp| sp.tokens.clone()).collect();
     // The property filter is flagged too: the vector is a smoke run, and the
@@ -57,6 +57,58 @@ fn a_native_vector_becomes_settings_and_names_what_it_could_not_apply() {
             argv(&["-wp-prop=-@terminates"]),
         ]
     );
+}
+
+#[test]
+fn a_prover_removal_updates_the_list_accumulated_across_options() {
+    let vector = argv(&["-wp", "-wp-prover", "alt-ergo,z3,z3", "-wp-prover=-z3,+none", "a.c"]);
+    let out = interpret(&vector, "r", &[]).unwrap();
+    assert_eq!(out.settings.provers, ["alt-ergo", "none"]);
+    assert!(out.unreproduced().is_empty());
+}
+
+// The list a removal acts on starts from WP's default, which the interpreter
+// does not hold, so a removal of anything the vector did not add is refused
+// and leaves the settings as they were.
+#[test]
+fn a_prover_removal_without_a_prior_addition_is_not_applied() {
+    let out = interpret(&argv(&["-wp", "-wp-prover=-alt-ergo", "a.c"]), "r", &[]).unwrap();
+    assert!(out.settings.provers.is_empty());
+    assert_eq!(out.unreproduced().len(), 1);
+    let out = interpret(&argv(&["-wp", "-wp-prover=z3,-cvc5,+none", "a.c"]), "r", &[]).unwrap();
+    assert!(out.settings.provers.is_empty(), "the option is applied whole or not at all");
+    assert_eq!(out.unreproduced().len(), 1);
+}
+
+// Frama-C reads an empty entry as something: no prover, no goal, or an abort.
+// Dropping it would run a different command and still call it applied.
+#[test]
+fn an_empty_list_entry_is_never_applied_as_if_it_were_absent() {
+    for option in [
+        ["-wp-prover=+", "a.c"],
+        ["-wp-prover=alt-ergo,", "a.c"],
+        ["-wp-prop=,", "a.c"],
+        ["-wp-fct=,", "a.c"],
+        ["-wp-fct=f,,g", "a.c"],
+        ["-inline-calls=f,,g", "a.c"],
+    ] {
+        let vector = argv(&["-wp", option[0], option[1]]);
+        let out = interpret(&vector, "r", &[]).unwrap();
+        assert_eq!(out.unreproduced().len(), 1, "{option:?}");
+    }
+    let out = interpret(&argv(&["-wp", "-wp-fct=f,g", "-wp-prop=a,b", "a.c"]), "r", &[]).unwrap();
+    assert!(out.unreproduced().is_empty());
+    assert_eq!(out.settings.functions, ["f", "g"]);
+}
+
+// A quoted operand is not an include directory or a define, whichever form
+// carries it, so the separate-operand form does not apply it either.
+#[test]
+fn a_quoted_preprocessor_operand_is_not_applied_in_the_separate_form() {
+    let out = interpret(&argv(&["-wp", "-cpp-extra-args", "-I \"dir\" -D X", "a.c"]), "r", &[]).unwrap();
+    assert!(out.settings.include_paths.is_empty(), "{:?}", out.settings.include_paths);
+    assert_eq!(out.settings.defines, ["X"], "the unquoted pair after it is still applied");
+    assert!(out.spans.iter().any(|s| matches!(s.kind, SpanKind::Unsupported(_))));
 }
 
 // Naming an unapplied option with its measurement is what keeps a run's
@@ -182,7 +234,7 @@ fn paths_resolve_against_the_root_without_normalizing() {
 use frama_c_mcp::mcp::server::recipe::{
     argv_digest, check_expectations, recipe_identity, recipe_result, reproduced, Observed,
     RECIPE_GOALS_BELOW_FLOOR, RECIPE_GOALS_UNPROVED, RECIPE_UNREACHABLE_MISMATCH,
-    RECIPE_UNREACHABLE_UNMEASURED,
+    RECIPE_SMOKE_INCOMPLETE, RECIPE_UNREACHABLE_UNMEASURED,
 };
 use frama_c_mcp::state::{Deviation, RecipeExpect};
 
@@ -226,8 +278,10 @@ fn a_smoke_run_compares_the_probe_count_and_needs_a_real_zero() {
     assert!(codes(&zero, true, &probe(Some(0))).is_empty());
     assert_eq!(codes(&zero, true, &probe(None)), [RECIPE_UNREACHABLE_UNMEASURED], "no observation is not zero");
 
-    // Nothing declared: nothing to fail, and the result says so.
     assert!(codes(&RecipeExpect::default(), true, &probe(None)).is_empty());
+    let failed = Observed { complete: false, ..probe(Some(0)) };
+    assert_eq!(codes(&RecipeExpect::default(), true, &failed), [RECIPE_SMOKE_INCOMPLETE]);
+    assert_eq!(codes(&zero, true, &failed), [RECIPE_SMOKE_INCOMPLETE]);
 }
 
 #[test]

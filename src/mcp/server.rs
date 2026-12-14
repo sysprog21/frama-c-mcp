@@ -1404,10 +1404,13 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
     // two, and every sibling block here pairs requested with effective in one
     // type, which is what a reader diffing two runs' configs relies on.
     let requested_provers = requested_wp_provers(params).ok().flatten();
-    let env_provers = env_wp_provers().ok().flatten();
+    let recipe = params.is_recipe();
+    let env_provers = (!recipe).then(|| env_wp_provers().ok().flatten()).flatten();
+    let env_timeout = (!recipe).then(|| env_wp_u32("FRAMAC_TIMEOUT").ok().flatten()).flatten();
+    let env_parallel = (!recipe).then(|| env_wp_u32("FRAMAC_PAR").ok().flatten()).flatten();
     let provers = requested_provers.clone().or_else(|| env_provers.clone());
-    let timeout = params.timeout.or_else(|| env_wp_u32("FRAMAC_TIMEOUT").ok().flatten());
-    let par = params.par.or_else(|| env_wp_u32("FRAMAC_PAR").ok().flatten());
+    let timeout = params.timeout.or(env_timeout);
+    let par = params.par.or(env_parallel);
     let provers_known = provers.is_some();
     let mut frama_c_options = vec![
         "-wp".to_string(),
@@ -1455,13 +1458,13 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
         },
         "timeout_seconds": {
             "requested": params.timeout,
-            "env_default": env_wp_u32("FRAMAC_TIMEOUT").ok().flatten(),
+            "env_default": env_timeout,
             "effective": timeout,
             "effective_known": timeout.is_some(),
         },
         "parallel": {
             "requested": params.par,
-            "env_default": env_wp_u32("FRAMAC_PAR").ok().flatten(),
+            "env_default": env_parallel,
             "effective": par,
             "effective_known": par.is_some(),
         },
@@ -1630,6 +1633,9 @@ pub fn effective_wp_timeout_from(
 }
 
 fn effective_wp_par(params: &RunWpParams) -> Result<Option<u32>, McpError> {
+    if params.is_recipe() {
+        return Ok(None);
+    }
     effective_wp_par_from(params, std::env::var("FRAMAC_PAR").ok().as_deref())
 }
 
@@ -1678,6 +1684,10 @@ const WP_CACHE_MODES: [&str; 6] = ["None", "Update", "Replay", "Rebuild", "Offli
 /// performed here and now passes `None`, as `scripts/check-tutorial-corpus.sh`
 /// does.
 fn effective_wp_cache(params: &RunWpParams) -> Result<&'static str, McpError> {
+    if params.is_recipe() {
+        let mode = std::env::var("FRAMAC_WP_CACHE").unwrap_or_default();
+        return Ok(validate_wp_cache_mode(&mode).unwrap_or("Update"));
+    }
     validate_wp_cache_mode(params.cache.as_deref().unwrap_or("Update"))
 }
 
@@ -3637,10 +3647,16 @@ impl FramaCMcpServer {
         if let Some(gap) = response.get("rte_diagnostic_gap") {
             reported["rte_diagnostic_gap"] = gap.clone();
         }
+        if response["property_selection_incomplete"] == true {
+            reported["property_selection_incomplete"] = json!(true);
+        }
 
         // Only a recipe run has one, so every other receipt keeps its digest.
         if let Some(recipe) = response.get("recipe") {
             reported["recipe"] = recipe.clone();
+        }
+        if let Some(counts) = response.get("recipe_cfg_counts") {
+            reported["recipe_cfg_counts"] = counts.clone();
         }
         response["proof_receipt"] = self
             .proof_receipt(Some(client), ProofReceiptRequest {
@@ -3717,12 +3733,12 @@ impl FramaCMcpServer {
             .as_ref()
             .map_or(decl_markers, |(_, selected)| selected.as_slice());
         let protocol_diagnostics = start_wp_proofs(client, Some(markers)).await?;
-        let tasks = drain_wp_tasks(client, WP_DRAIN_BUDGET).await?;
+        let mut progress = analysis::WpProofProgress::drain(client, params, protocol_diagnostics, None).await?;
         let mut wp_goals = crate::mcp::server::analysis::fetch_wp_goals(client).await?;
         let mut settled = None;
         if let (Some(prop), Some((infos, selected))) = (params.prop.as_deref(), prop_selection) {
             let (selection, goals) = self
-                .settle_prop_selection(client, &infos, prop, selected, wp_goals)
+                .settle_prop_selection(client, &infos, prop, selected, wp_goals, &mut progress)
                 .await?;
             wp_goals = goals;
             settled = Some(selection);
@@ -3732,7 +3748,7 @@ impl FramaCMcpServer {
             properties: settled.as_deref(),
         }
         .trim(&mut wp_goals);
-        Ok((protocol_diagnostics, tasks, wp_goals))
+        Ok((progress.diagnostics, progress.tasks, wp_goals))
     }
 
     /// Push run_wp's prover, timeout, and memory-model settings onto one
@@ -3754,14 +3770,15 @@ impl FramaCMcpServer {
                 .map_err(McpError::from)?;
         }
 
-        // Set every run, not only when the caller named a mode. Frama-C
-        // settings are process state on a long-lived session, so setting this
-        // conditionally would leave one `cache: "None"` call governing every
-        // later run that omitted the parameter.
-        client
-            .set("plugins.wp.setCacheMode", json!(effective_wp_cache(params)?))
-            .await
-            .map_err(McpError::from)?;
+        // Reset the mode on a long-lived session so one caller's cache
+        // selection cannot govern the next call. A recipe starts in a fresh
+        // process and inherits WP's cache policy.
+        if !params.is_recipe() {
+            client
+                .set("plugins.wp.setCacheMode", json!(effective_wp_cache(params)?))
+                .await
+                .map_err(McpError::from)?;
+        }
 
         let model = params.model.as_deref().unwrap_or(default_wp_model());
         self.validate_wp_model(model).await?;

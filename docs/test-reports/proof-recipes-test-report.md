@@ -4,6 +4,15 @@ Covers the implementation of docs/design/proof-recipes (steps 0 to 5). Measured
 on Frama-C 33.0, Alt-Ergo 2.6.3 and Z3 4.8.12, against ActoRT's own Makefile
 vectors, expanded with make -n.
 
+Scope of the measurements: the replay below ran before recipe proofs moved to
+WP's own batch selection (the execStartRecipeProofs request). That change
+alters what a vector means where it is silent: the prover, timeout and cache
+come from WP rather than from values this server sets, `-wp-prover` lists
+accumulate and honor removals instead of the last one winning, and a smoke
+run with no timeout uses WP's. The goal counts and verdicts in the table were
+not re-measured against it. The automated tests in section 5 and the stdio
+suite cover the new behavior; the replay itself still needs a rerun.
+
 ## 1. Replay through the server
 
 Each run registered as a recipe, then `run_wp {verify_profile, run}`. Every run
@@ -81,5 +90,8 @@ MCP-only field, or a different expectation); none was taken.
   covers faithful, unfaithful, excused, below-floor and smoke runs, the identity
   inside the receipt, the model reaching WP, and the refusals.
 - Mutation check on the interpreter: disabling the unsigned-pair and
-  prover-supersession rules fails two tests each time.
-- Full gates at the final tree: 18 of 18, 779 unit and 199 stdio tests.
+  prover-supersession rules fails two tests each time. The supersession rule
+  was later replaced by accumulation, and the empty-entry and quoted-operand
+  rules were checked the same way.
+- Full gates at the last full run: 18 of 18, 782 unit and 202 stdio tests; 783
+  unit tests after the review fixes.

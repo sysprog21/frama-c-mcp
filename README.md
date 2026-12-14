@@ -499,21 +499,23 @@ their generated source is not the registered build target.
 A target can instead be registered as a recipe: the exact Frama-C argument
 vectors its own gate runs. A profile body with a `runs` key is a recipe, with
 `root`, `runs` and optional `build_gates`; each run has a `name`, an `argv`
-(expanded, relative to `root`), an optional `expect` (`min_goals`, or
-`unreachable` for a smoke run), `deviations` (the only place a recipe says this
+(expanded, relative to `root`), an optional `expect` (`min_goals` for proof
+runs and `unreachable` for smoke runs), `deviations` (the only place a recipe says this
 server will run something other than the vector) and `inert_omissions` (tokens
 this server cannot apply, each with a `measured` text saying what was compared).
 `run_wp {verify_profile: "sched-pop", run: "pop"}` runs one of them in a fresh
-Frama-C process loaded from the vector's own options, with WP's own defaults
-where it is silent (the result says which). The proof parameters are refused
+Frama-C process loaded from the vector's own options. The vector must enable
+WP. Repeated `-wp-prover` arguments accumulate, and an omitted prover list
+lets Frama-C select its native default, recorded as `prover: "native"` under
+`defaults_applied`. The proof parameters are refused
 beside `run`, since the vector already states each. The result carries a
-`recipe` block: every token of the vector as applied, superseded, unreproduced,
+`recipe` block: every token of the vector as applied, unreproduced,
 unsupported or inert; what was observed; and a verdict that keeps `reproduced`
 (the vector was applied as written) apart from `gate` (the native predicate
 held). `evidence` is true only when the run executed, was reproduced apart from
 listed inert omissions, and the gate held. Its identity is hashed into the
 receipt. `check` refuses a recipe name, and so does a settings-profile call.
-A smoke run is the probe over the session's printed AST and counts failed smoke
+A smoke run must complete successfully. It probes the session's printed AST and counts failed smoke
 goals, which can differ from the gate's count of warning lines when two goals
 share a source position; the result then reports `RECIPE_UNREACHABLE_MISMATCH`
 with both numbers.

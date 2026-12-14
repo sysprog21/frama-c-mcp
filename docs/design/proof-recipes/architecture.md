@@ -1,8 +1,10 @@
 # Proof recipes: architecture
 
 Stage: architecture (docs/workflow.md section 2.2). Status: CONFIRMED by the
-user, amended after the design review (decisions 9 to 12); section 6.6 was revised after measurement (see there). Follows docs/research/proof-recipes-research.md, whose decisions
-this document takes as given. Nothing here is implemented.
+user, amended after the design review (decisions 9 to 12; decision 12 was taken
+after measurement). Follows docs/research/proof-recipes-research.md, whose
+decisions this document takes as given. Implemented through step 5 (see
+detailed-design.md for where the code departs from this text).
 
 ## 1. Goal and non-goals
 
@@ -40,7 +42,7 @@ recipes.json  --reload_project {verify_profiles}-->  registry (session)
 
 ## 3. Data model
 
-A profile that has `runs` is a recipe profile. It carries only `runs` and
+A profile that has `runs` is a recipe profile. It carries only `root`, `runs` and
 `build_gates`; any other settings key beside `runs` is refused, because the
 vector is the only description of a run and a second description can disagree
 with it. A profile without `runs` is a legacy profile and behaves as today.
@@ -92,7 +94,10 @@ and the run is still the native run as far as the goal set is concerned.
 
 `expect.min_goals` is a floor, as in the existing profile field. `expect.
 unreachable` is the exact number of smoke tests the run reports as failed, the
-same quantity as the native gate's count of "Failed smoke-test" lines. A run states
+meant as the native gate's count of "Failed smoke-test" lines. The probe counts
+failed goals, and the two differ where one position yields several goals
+(sched-smoke: 6 goals, 5 lines), which the result then reports as a mismatch.
+A run states
 whichever applies; both absent is allowed and means no expectation was
 declared, which the result says.
 
@@ -318,16 +323,16 @@ repository ships the pilot recipes as test data and a proposed patch.
      sched-pop: 80/80 either way, and the only difference is 7 pedantic-assigns
      warnings (16 warnings against 9).
    Two further facts for M2: sched-smoke repeats `-wp-prover` (COMMON's
-   `alt-ergo,z3`, then `z3`), so the last occurrence wins; and `-inline-calls`
-   needs the new load option (item 1). The threshold set here (about one
+   `alt-ergo,z3`, then `z3`), which Frama-C accumulates as a list, and
+   `-inline-calls` needs the new load option (item 1). The threshold set here (about one
    unreproducible token per run) is exceeded literally: two options in the
    COMMON runs. Both are measured inert for the goal set, so the question is
    policy, not feasibility: does a measured-inert omission keep a run's
-   result as evidence? Proposed: a recipe may list `inert_omissions`, each
-   with its tokens and the measurement that justifies it; the result shows
-   them, and evidence stays true only while they are listed and the
-   measurement is named. Unlisted unreproduced options still make the run
-   exploratory. This needs the user's decision before refinement.
+   result as evidence? Resolved by decision 8: a recipe may list
+   `inert_omissions`, each with its tokens and the measurement that justifies
+   it; the result shows them, and evidence stays true only while they are
+   listed and the measurement is named. Unlisted unreproduced options still
+   make the run exploratory.
 
 ## 8. Concurrency
 

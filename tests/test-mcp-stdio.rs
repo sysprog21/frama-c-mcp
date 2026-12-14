@@ -2870,6 +2870,43 @@ async fn run_wp_prop_filter_includes_global_axioms() {
     let _ = client.cancel().await;
 }
 
+#[tokio::test]
+async fn a_function_scoped_proof_reports_an_explicitly_selected_global_lemma() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lemma.c");
+    std::fs::write(&file, "/*@ lemma unprovable: \\false; */\nvoid target(void) {}\n").unwrap();
+    let client = spawn_mcp_client(file.to_str().unwrap()).await;
+    let scoped = call_tool_json(&client, "run_wp", json!({
+        "functions": ["target"], "prop": "unprovable", "timeout": 1,
+    })).await.unwrap();
+    let goals = scoped["proof_receipt"]["goals"].as_array().expect("receipt goals");
+    assert_eq!(goals.len(), 1, "{scoped:?}");
+    assert_eq!(goals[0]["fct"], Value::Null, "{goals:?}");
+    assert_ne!(goals[0]["status"], "valid", "{goals:?}");
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn an_unproved_late_property_is_reported_even_when_the_queue_drained() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("late.c");
+    std::fs::write(&file, r#"
+/*@ requires positive: n > 0; assigns \nothing; */
+void callee(int n) {}
+/*@ ensures return_zero: \result == 0; assigns \nothing; */
+int caller(int n) { callee(n); return 0; }
+"#).unwrap();
+    let client = spawn_mcp_client(file.to_str().unwrap()).await;
+    let response = call_tool_json(&client, "run_wp", json!({
+        "functions": ["caller"], "prop": "return_zero,positive",
+    })).await.unwrap();
+    assert_eq!(response["drained"], true, "{response:?}");
+    assert_eq!(response["property_selection_incomplete"], true, "{response:?}");
+    assert_eq!(response["unresolved_properties"].as_array().unwrap().len(), 1, "{response:?}");
+    assert_eq!(response["proof_receipt"]["reported"]["property_selection_incomplete"], true);
+    let _ = client.cancel().await;
+}
+
 /// `get_wp_goals {since}` says what changed, not what exists.
 ///
 /// The join is on `stable_goal_id`, so it only means anything if those ids
@@ -14085,9 +14122,13 @@ async fn a_recipe_run_is_evidence_only_when_its_vector_was_applied_and_its_gate_
                     {"name": "excused", "argv": proof(&["-no-warn-unaligned-pointer"]),
                      "inert_omissions": measured},
                     {"name": "floor", "argv": proof(&[]), "expect": {"min_goals": 9999}},
-                    {"name": "smoke", "argv": ["-wp", "-wp-prover", "z3", "-wp-smoke-tests",
+                    {"name": "smoke", "argv": ["-wp", "-wp-prover", "z3", "-wp-prover", "none", "-wp-smoke-tests",
                                                "-wp-fct", "swap", "swap-frame.c"],
-                     "expect": {"unreachable": 0}}
+                     "expect": {"unreachable": 0}},
+                    {"name": "smoke-default", "argv": ["-wp", "-wp-smoke-tests",
+                                                       "-wp-fct", "swap", "swap-frame.c"]},
+                    {"name": "smoke-error", "argv": ["-wp", "-wp-smoke-tests",
+                                                     "-wp-fct", "missing_function", "swap-frame.c"]}
                 ]},
                 "settings": {"sources": [c_file.to_str().unwrap()], "functions": ["swap"]}
             }
@@ -14142,6 +14183,19 @@ async fn a_recipe_run_is_evidence_only_when_its_vector_was_applied_and_its_gate_
     let smoke = run("smoke").await;
     assert_eq!(smoke["recipe"]["observed"]["smoke_failed"], 0, "{smoke:?}");
     assert_eq!(smoke["recipe"]["evidence"], true, "{smoke:?}");
+    assert_eq!(smoke["smoke_probe"]["provers"], "z3,none", "{smoke:?}");
+
+    let native_default = run("smoke-default").await;
+    assert_eq!(native_default["recipe"]["defaults_applied"]["prover"], "native");
+    assert_eq!(native_default["recipe"]["evidence"], true, "{native_default:?}");
+    let command = native_default["smoke_probe"]["command"].as_array().unwrap();
+    assert!(!command.contains(&json!("-wp-prover")), "{command:?}");
+    assert!(!command.contains(&json!("-wp-timeout")), "{command:?}");
+
+    let failed_smoke = run("smoke-error").await;
+    assert_eq!(failed_smoke["smoke_probe"]["ran"], false, "{failed_smoke:?}");
+    assert_eq!(failed_smoke["recipe"]["evidence"], false, "{failed_smoke:?}");
+    assert_eq!(failed_smoke["recipe"]["verdict"]["failures"][0]["code"], "RECIPE_SMOKE_INCOMPLETE");
     assert!(smoke.get("proof_receipt").is_none(), "a smoke run proves nothing");
 
     // Refusals change nothing: a second statement of a setting, an unknown
@@ -14174,4 +14228,64 @@ async fn a_recipe_run_is_evidence_only_when_its_vector_was_applied_and_its_gate_
         "{:?}",
         checked["reload"]
     );
+}
+
+#[tokio::test]
+async fn recipe_proofs_use_native_provers_and_generate_rte_only_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("recipe.c");
+    std::fs::write(&file, r#"
+/*@ axiomatic Values { logic integer value(integer x); axiom one: value(1) == 1; } */
+/*@ lemma unprovable: \forall integer x; value(x) >= 0; */
+/*@ assigns \nothing; ensures \result == value(1); */
+int external_goal(void) { return 1; }
+/*@ assigns \nothing; ensures \result == 0; */
+int divtest(int x) { int unused = 1 / x; return 0; }
+"#).unwrap();
+    let client = spawn_mcp_client_with_env(file.to_str().unwrap(), &[
+        ("FRAMAC_PROVERS", "not-a-prover"),
+        ("FRAMAC_PAR", "not-a-number"),
+    ]).await;
+    call_tool_json(&client, "reload_project", json!({
+        "files": [file],
+        "verify_profiles": {"native": {"root": dir.path(), "runs": [
+            {"name": "none", "argv": ["-wp", "-wp-fct", "external_goal", "-wp-prover", "none", "recipe.c"]},
+            {"name": "repeated", "argv": ["-wp", "-wp-fct", "external_goal",
+                                         "-wp-prover", "alt-ergo", "-wp-prover", "none", "recipe.c"]},
+            {"name": "no-rte", "argv": ["-wp", "-wp-fct", "divtest", "recipe.c"], "expect": {"min_goals": 4}},
+            {"name": "rte", "argv": ["-wp", "-wp-rte", "-wp-fct", "divtest", "recipe.c"]},
+            {"name": "native-scope", "argv": ["-wp", "-wp-fct", "divtest", "-wp-prop", "unprovable", "recipe.c"]},
+            {"name": "unknown", "argv": ["-wp", "-wp-prover", "no-such-prover", "recipe.c"]}
+        ]}}
+    })).await.unwrap();
+    let run = |name: &str| call_tool_json(&client, "run_wp", json!({"verify_profile": "native", "run": name}));
+
+    let none = run("none").await.unwrap();
+    assert_eq!(none["recipe"]["verdict"]["reproduced"], true, "{none:?}");
+    assert_eq!(none["recipe"]["evidence"], false, "{none:?}");
+    assert!(
+        none["recipe"]["observed"]["valid"].as_u64().unwrap() < none["recipe"]["observed"]["goals"].as_u64().unwrap(),
+        "{none:?}"
+    );
+    let repeated = run("repeated").await.unwrap();
+    assert_eq!(repeated["effective_wp_config"]["provers"]["effective"], json!(["alt-ergo", "none"]));
+    assert_eq!(repeated["recipe"]["evidence"], true, "{repeated:?}");
+
+    let no_rte = run("no-rte").await.unwrap();
+    let rte = run("rte").await.unwrap();
+    assert_eq!(no_rte["effective_wp_config"]["rte"], false);
+    assert_eq!(no_rte["recipe"]["evidence"], true, "{no_rte:?}");
+    assert_eq!(rte["effective_wp_config"]["rte"], true);
+    assert_eq!(rte["recipe"]["evidence"], false, "{rte:?}");
+    let goals = |response: &Value| response["recipe"]["observed"]["goals"].as_u64().unwrap();
+    assert_eq!(goals(&no_rte), 4, "{no_rte:?}");
+    assert_eq!(goals(&rte), goals(&no_rte) + 1, "{rte:?}");
+
+    let native_scope = run("native-scope").await.unwrap();
+    assert_eq!(goals(&native_scope), 0, "{native_scope:?}");
+    assert_eq!(native_scope["recipe"]["evidence"], false, "{native_scope:?}");
+    let unknown = run("unknown").await.unwrap();
+    assert_eq!(unknown["recipe"]["executed"], false, "{unknown:?}");
+    assert_eq!(unknown["recipe"]["unreproduced_options"], json!([["-wp-prover", "no-such-prover"]]));
+    let _ = client.cancel().await;
 }

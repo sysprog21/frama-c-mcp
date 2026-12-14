@@ -2311,6 +2311,13 @@ fn a_recipe_is_refused_when_its_vector_cannot_be_trusted() {
     refused(registry_with(with_key(run(), "argv", json!(["-wp", "-wp-rte"]))), "no source file");
     refused(registry_with(with_key(run(), "argv", json!(["-wp", "$(CFILES)", "a.c"]))), "command substitution");
     refused(registry_with(with_key(run(), "expect", json!({"min_goals": 0}))), "checks nothing");
+    refused(registry_with(with_key(run(), "expect", json!({"min_goals": 1}))), "expect.min_goals");
+    refused(registry_with(with_key(run(), "argv", json!(["-wp", "a.c"]))), "expect.unreachable");
+    refused(registry_with(with_key(run(), "argv", json!(["a.c"]))), "must enable WP");
+    refused(registry_with(with_key(run(), "argv", json!(["-wp", "-no-wp", "a.c"]))), "must enable WP");
+    refused(registry_with(with_key(run(), "deviations", json!([
+        {"replace": ["-wp-smoke-tests"], "with": [], "reason": "run proof only"}
+    ]))), "expect.unreachable");
     refused(registry_with(with_key(run(), "extra", json!(1))), "extra");
 
     // One bad recipe takes a good settings profile down with it.

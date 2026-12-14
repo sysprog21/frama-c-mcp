@@ -1266,6 +1266,103 @@ let () =
                        `Assoc [("param", `String k); ("value", v)]
                      ) !changed))]))
 
+(* ====== execStartRecipeProofs ====== *)
+
+let known_recipe_prover = function
+  | "none" -> true
+  | name ->
+#if FRAMAC_MAJOR >= 33
+    Option.is_some (Wp.Prover.parse name)
+#else
+    Option.is_some (Wp.VCS.parse_prover name)
+#endif
+
+let start_recipe_proofs functions provers rte =
+  let fct = match functions with
+    | [] -> Wp.Wp_parameters.Fct_all
+    | names ->
+      let module Kfs = Cil_datatype.Kf.Set in
+      let add kfs name =
+        let selected =
+          Kfs.filter Kernel_function.is_definition
+            (Parameter_customize.get_c_ified_functions name)
+        in
+        if Kfs.is_empty selected then invalid_arg ("no function " ^ name);
+        Kfs.union selected kfs
+      in
+      Wp.Wp_parameters.Fct_list (List.fold_left add Kfs.empty names)
+  in
+  let module Rte = Wp.Wp_parameters.RTE in
+  let module Provers = Wp.Wp_parameters.Provers in
+  let previous_provers = Provers.get () in
+  let restore_rte =
+    if Rte.is_set () then
+      let previous = Rte.get () in (fun () -> Rte.set previous)
+    else Rte.clear
+  in
+  let restore () =
+    restore_rte ();
+    Provers.set previous_provers;
+    Wp.CfgInfos.trivial_terminates := 0;
+    Wp.WpReached.unreachable_proved := 0;
+    Wp.WpReached.unreachable_failed := 0
+  in
+  Fun.protect ~finally:restore
+    (fun () ->
+       (* An empty list means the vector named no prover: WP keeps its own
+          selection, and only an explicit "none" turns proving off. *)
+       if provers <> [] then Provers.set provers;
+       if rte then Rte.set true else Rte.clear ();
+       let generator = Wp.Generator.create () in
+       Wp.Dyncall.compute ();
+       let prop = Wp.Wp_parameters.Properties.get () in
+       Wp.WpTarget.compute generator#model ~fct ~prop ();
+       let goals = generator#compute_main ~fct ~prop () in
+       (* Before 33, WP counts these in its batch summary but keeps them
+          outside the goal table. The prover pass resets the counters. *)
+       let cfg_counts =
+#if FRAMAC_MAJOR >= 33
+         `Null
+#else
+         let valid = !Wp.CfgInfos.trivial_terminates + !Wp.WpReached.unreachable_proved in
+         let total = valid + !Wp.WpReached.unreachable_failed in
+         `Assoc [("goals", `Int total); ("valid", `Int valid)]
+#endif
+       in
+       Wp.Register.do_wp_proofs goals;
+       cfg_counts)
+
+let () =
+  let s = Server.Request.signature () in
+  let get_functions = Server.Request.param s
+    ~name:"functions" ~descr:(Markdown.plain
+      "Native WP function selection. Null validates the prover list without scheduling.")
+    (module Server.Data.Joption(Server.Data.Jlist(Server.Data.Jstring))) in
+  let get_rte = Server.Request.param s
+    ~name:"rte" ~descr:(Markdown.plain "Generate WP runtime-error guards")
+    (module Server.Data.Jbool) in
+  let get_provers = Server.Request.param s
+    ~name:"provers" ~descr:(Markdown.plain "Native WP prover selection")
+    (module Server.Data.Jlist(Server.Data.Jstring)) in
+  let set_unknown = Server.Request.result s
+    ~name:"unknown_provers" ~descr:(Markdown.plain "Unknown prover names")
+    (module Server.Data.Jlist(Server.Data.Jstring)) in
+  let set_cfg_counts = Server.Request.result s
+    ~name:"cfg_counts" ~descr:(Markdown.plain "Native counts of CFG obligations absent from the goal table")
+    (module Server.Data.Jany) in
+  Server.Request.register_sig s ~package ~kind:`EXEC
+    ~name:"execStartRecipeProofs"
+    ~descr:(Markdown.plain "Schedule proofs using WP's batch goal selection")
+    (fun rq () ->
+       let provers = get_provers rq in
+       let unknown = List.filter (fun p -> not (known_recipe_prover p)) provers in
+       let cfg_counts = match get_functions rq, unknown with
+         | Some functions, [] -> start_recipe_proofs functions provers (get_rte rq)
+         | _ -> `Null
+       in
+       set_cfg_counts rq cfg_counts;
+       set_unknown rq unknown)
+
 (* ====== execCreateSandbox ====== *)
 
 let () =

@@ -3349,6 +3349,7 @@ async fn a_smoke_probe_does_not_forward_the_property_filter() {
             model: None,
             functions: &["target".to_string()],
             dead_call: true,
+            native_defaults: false,
             run: &json!({}),
         },
     )
@@ -3403,6 +3404,7 @@ async fn a_smoke_probe_drops_dead_call_goals_only_when_asked() {
                 model: None,
                 functions: &["target".to_string()],
                 dead_call,
+                native_defaults: false,
                 run: &json!({}),
             },
         )

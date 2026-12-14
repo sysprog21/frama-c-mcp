@@ -14,14 +14,9 @@ use crate::mcp::server::recipe::{
 };
 use crate::state::{deviated_argv, RecipeRun};
 
-/// What WP itself uses when the vector says nothing, per frama-c -wp-help on
-/// 33.0. Stated here so a run is deterministic and the result can print them.
+/// WP's model and timeout defaults on supported Frama-C versions.
 const WP_DEFAULT_TIMEOUT_SECONDS: u32 = 2;
 const WP_DEFAULT_MODEL: &str = "Typed";
-const WP_DEFAULT_PROVER: &str = "alt-ergo";
-
-/// The smoke probe's own timeout when the vector has none, which is not WP's.
-const SMOKE_PROBE_DEFAULT_TIMEOUT_SECONDS: u32 = 10;
 
 /// Everything decided before any state changes.
 struct Prepared {
@@ -100,17 +95,20 @@ fn load_options(settings: &RunSettings) -> ProjectLoadOptions {
 /// The failure a probe's output counts as, or None when it measured nothing.
 fn smoke_observation(probe: &serde_json::Value) -> Observed {
     let ran = probe["ran"].as_bool() == Some(true);
-    let measured = ran && probe["total"].is_u64();
-    let failed = probe["failed"].as_array().map(Vec::len);
+    let total = probe["total"].as_u64();
+    let passed = probe["passed"].as_u64();
+    // The summary also counts failures whose individual diagnostic was
+    // merged, reworded, or omitted.
+    let failed = total.zip(passed).and_then(|(total, passed)| total.checked_sub(passed));
     let classified = probe["failed_detail"].as_array().map(|detail| {
         detail.iter().filter(|d| d["kind"] == "unreachable_code").count()
     });
     Observed {
         complete: ran,
-        goals: probe["total"].as_u64().unwrap_or(0) as usize,
-        valid: probe["passed"].as_u64().unwrap_or(0) as usize,
-        smoke_failed: if measured { failed } else { None },
-        smoke_unreachable_classified: if measured { classified } else { None },
+        goals: total.unwrap_or(0) as usize,
+        valid: passed.unwrap_or(0) as usize,
+        smoke_failed: failed.filter(|_| ran).map(|count| count as usize),
+        smoke_unreachable_classified: classified.filter(|_| ran),
     }
 }
 
@@ -137,8 +135,20 @@ fn proof_observation(response: &serde_json::Value) -> Observed {
             (trimmed["count"].as_u64().unwrap_or(0) as usize, valid)
         }
     };
+    let cfg_counts = &response["recipe_cfg_counts"];
+    let goals = goals + cfg_counts["goals"].as_u64().unwrap_or(0) as usize;
+    let valid = valid + cfg_counts["valid"].as_u64().unwrap_or(0) as usize;
+    let provers_disabled = response.pointer("/effective_wp_config/provers/effective")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|provers| !provers.is_empty() && provers.iter().all(|prover| prover == "none"));
     Observed {
-        complete: response["drained"].as_bool() == Some(true),
+        complete: response["drained"] == true
+            && goals > 0
+            && !provers_disabled
+            && response["messages_truncated"] == false
+            && response["messages"].as_array().is_some_and(|messages| {
+                messages.iter().all(|message| !matches!(message["kind"].as_str(), Some("ERROR" | "FAILURE")))
+            }),
         goals,
         valid,
         ..Observed::default()
@@ -146,6 +156,36 @@ fn proof_observation(response: &serde_json::Value) -> Observed {
 }
 
 impl FramaCMcpServer {
+    pub(super) async fn start_recipe_proofs(
+        &self,
+        client: &FramaCClient,
+        params: &RunWpParams,
+        rte: bool,
+    ) -> Result<(Vec<serde_json::Value>, Option<serde_json::Value>), McpError> {
+        let proof = client.exec_with_diagnostics(
+            "plugins.ast-utils.execStartRecipeProofs",
+            json!({
+                "functions": params.functions.as_deref().unwrap_or_default(),
+                "provers": params.provers.as_deref().unwrap_or_default(),
+                "rte": rte,
+            }),
+            WP_PROOF_BUDGET,
+        )
+        .await
+        .map_err(McpError::from)?;
+        let unknown = proof.data["unknown_provers"].as_array().ok_or_else(|| {
+            McpError::internal_error("WP did not report which recipe provers it recognized", None)
+        })?;
+        if !unknown.is_empty() {
+            return Err(McpError::invalid_params(
+                format!("WP did not recognize recipe provers {unknown:?}"),
+                Some(json!({"unknown_recipe_provers": unknown})),
+            ));
+        }
+        let cfg_counts = proof.data.get("cfg_counts").filter(|counts| !counts.is_null()).cloned();
+        Ok((vec![json!(proof.diagnostics)], cfg_counts))
+    }
+
     /// Run one native command of a recipe profile.
     ///
     /// Requires: params.verify_profile names a registered recipe profile and
@@ -157,11 +197,12 @@ impl FramaCMcpServer {
     /// A refusal before the load changes no state; a failed load is reported
     /// in the block with executed false.
     pub(super) async fn run_recipe(&self, params: RunWpParams) -> Result<CallToolResult, McpError> {
-        let prepared = self.prepare_recipe_run(&params).await?;
+        let mut prepared = self.prepare_recipe_run(&params).await?;
 
         // Same order as reload_project, and the project-lock check repeated
         // under the locks for the same reason it is there.
         let _wp_guard = self.main_wp_lock.lock().await;
+        let _eva_guard = self.main_eva_lock.lock().await;
         self.refuse_run_wp_while_project_locked().await?;
         if let Err(error) = self.load_for_recipe(&prepared).await {
             return Ok(json_result(recipe_not_run(&prepared, &error)));
@@ -171,7 +212,19 @@ impl FramaCMcpServer {
         let (mut response, observed) = if smoke {
             self.recipe_smoke_run(&prepared).await?
         } else {
-            let response = self.recipe_proof_run(&prepared).await?;
+            let mut response = match self.recipe_proof_run(&prepared).await {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(unknown) = error.data.as_ref().and_then(|data| data.get("unknown_recipe_provers")) {
+                        prepared.interpreted.mark_unapplied_provers(unknown);
+                    }
+                    return Ok(json_result(recipe_not_run(&prepared, &error)));
+                }
+            };
+            let client = self.require_client().await?;
+            let (messages, truncated) = drain_messages(&client).await;
+            response["messages"] = json!(messages);
+            response["messages_truncated"] = json!(truncated);
             let observed = proof_observation(&response);
             (response, observed)
         };
@@ -221,13 +274,9 @@ impl FramaCMcpServer {
         };
         let at = format!("profile \"{profile_name}\", run \"{run_name}\"");
         let executed = deviated_argv(&run.argv, &run.deviations).map_err(|e| invalid(format!("{at}: {e}")))?;
-        let omitted: Vec<_> = run.inert_omissions.clone();
-        let interpreted =
-            interpret(&executed, &root, &omitted).map_err(|e| invalid(format!("{at}: {e}")))?;
+        let interpreted = interpret(&executed, &root, &run.inert_omissions).map_err(|e| invalid(format!("{at}: {e}")))?;
+        interpreted.validate_run(&run.expect).map_err(|e| invalid(format!("{at}: {e}")))?;
         let settings = &interpreted.settings;
-        if settings.files.is_empty() {
-            return Err(invalid(format!("{at}: the vector names no source file after deviations")));
-        }
         if let Some(asked) = &params.functions {
             let same = crate::mcp::server::analysis::profile_covers_exactly(asked, &settings.functions);
             if !same {
@@ -253,12 +302,9 @@ impl FramaCMcpServer {
     }
 
     /// A fresh process, so no setting an earlier run left in WP or the kernel
-    /// can reach this one. The caller holds main_wp_lock; the EVA lock is
-    /// taken here and released when the load is done, as reload_project holds
-    /// it only through the load.
+    /// can reach this one. The caller holds main_wp_lock and main_eva_lock
+    /// through observation so EVA cannot change the project after this load.
     async fn load_for_recipe(&self, prepared: &Prepared) -> Result<(), McpError> {
-        let _eva_guard = self.main_eva_lock.lock().await;
-        self.refuse_run_wp_while_project_locked().await?;
         if let Some(live) = self.main_frama_c_state.lock().await.as_mut() {
             live.poisoned = true;
         }
@@ -270,16 +316,14 @@ impl FramaCMcpServer {
 
     /// The proof run: the vector's settings through the one transaction every
     /// main-instance run_wp uses, with WP's own defaults where it is silent.
-    async fn recipe_proof_run(&self, prepared: &Prepared) -> Result<serde_json::Value, McpError> {
+    async fn recipe_proof_run(
+        &self,
+        prepared: &Prepared,
+    ) -> Result<serde_json::Value, McpError> {
         let settings = prepared.settings();
-        let provers = if settings.provers.is_empty() {
-            WP_DEFAULT_PROVER.to_string()
-        } else {
-            settings.provers.join(",")
-        };
         let run_params = RunWpParams {
             functions: (!settings.functions.is_empty()).then(|| settings.functions.clone()),
-            prover: Some(provers),
+            provers: (!settings.provers.is_empty()).then(|| settings.provers.clone()),
             timeout: Some(settings.timeout.unwrap_or(WP_DEFAULT_TIMEOUT_SECONDS)),
             model: Some(settings.model.clone().unwrap_or_else(|| WP_DEFAULT_MODEL.to_string())),
             prop: settings.prop.clone(),
@@ -317,6 +361,7 @@ impl FramaCMcpServer {
                 model: settings.model.as_deref(),
                 functions: &settings.functions,
                 dead_call: settings.smoke_dead_call,
+                native_defaults: true,
                 run: &run,
             },
         )
@@ -330,14 +375,13 @@ impl FramaCMcpServer {
 fn defaults_applied(settings: &RunSettings) -> serde_json::Value {
     let mut defaults = serde_json::Map::new();
     if settings.timeout.is_none() {
-        let seconds = if settings.smoke { SMOKE_PROBE_DEFAULT_TIMEOUT_SECONDS } else { WP_DEFAULT_TIMEOUT_SECONDS };
-        defaults.insert("timeout_seconds".to_string(), json!(seconds));
+        defaults.insert("timeout_seconds".to_string(), json!(WP_DEFAULT_TIMEOUT_SECONDS));
     }
-    if !settings.smoke && settings.model.is_none() {
+    if settings.model.is_none() {
         defaults.insert("model".to_string(), json!(WP_DEFAULT_MODEL));
     }
-    if !settings.smoke && settings.provers.is_empty() {
-        defaults.insert("prover".to_string(), json!(WP_DEFAULT_PROVER));
+    if settings.provers.is_empty() {
+        defaults.insert("prover".to_string(), json!("native"));
     }
     serde_json::Value::Object(defaults)
 }

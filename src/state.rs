@@ -721,12 +721,12 @@ fn validate_recipe_profile(profile_name: &str, profile: &mut RecipeProfile) -> R
             return Err(format!("{at}: the name is used twice"));
         }
         seen.push(run.name.clone());
-        validate_recipe_run(&at, run)?;
+        validate_recipe_run(&at, &profile.root, run)?;
     }
     Ok(())
 }
 
-fn validate_recipe_run(at: &str, run: &RecipeRun) -> Result<(), String> {
+fn validate_recipe_run(at: &str, root: &str, run: &RecipeRun) -> Result<(), String> {
     if run.argv.is_empty() {
         return Err(format!("{at}: argv is empty"));
     }
@@ -745,7 +745,9 @@ fn validate_recipe_run(at: &str, run: &RecipeRun) -> Result<(), String> {
         return Err(format!("{at}: min_goals 0 checks nothing; omit it to declare no floor"));
     }
     let deviated = deviated_argv(&run.argv, &run.deviations).map_err(|e| format!("{at}: {e}"))?;
-    omission_spans(&deviated, &run.inert_omissions).map_err(|e| format!("{at}: {e}"))?;
+    let interpreted = crate::mcp::server::recipe::interpret(&deviated, root, &run.inert_omissions)
+        .map_err(|e| format!("{at}: {e}"))?;
+    interpreted.validate_run(&run.expect).map_err(|e| format!("{at}: {e}"))?;
     Ok(())
 }
 

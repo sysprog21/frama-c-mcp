@@ -16,10 +16,6 @@ pub enum SpanKind {
     /// Turned into a setting.
     Applied,
 
-    /// Turned into a setting that a later occurrence replaced. Only the prover
-    /// list is last-wins, and sched-smoke repeats it.
-    Superseded,
-
     /// A known option this server has no setting for, or a token it does not
     /// know. The reason says which.
     Unreproduced(String),
@@ -47,6 +43,7 @@ pub struct Span {
 /// otherwise, which is what the native command does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSettings {
+    pub wp: bool,
     pub files: Vec<String>,
     pub include_paths: Vec<String>,
     pub defines: Vec<String>,
@@ -68,6 +65,7 @@ pub struct RunSettings {
 impl Default for RunSettings {
     fn default() -> Self {
         Self {
+            wp: false,
             files: Vec::new(),
             include_paths: Vec::new(),
             defines: Vec::new(),
@@ -95,12 +93,41 @@ pub struct Interpreted {
 }
 
 impl Interpreted {
+    pub(super) fn mark_unapplied_provers(&mut self, unknown: &Value) {
+        for span in &mut self.spans {
+            if span.kind == SpanKind::Applied
+                && span.tokens.first().is_some_and(|t| t == "-wp-prover" || t.starts_with("-wp-prover="))
+            {
+                span.kind = SpanKind::Unreproduced(format!("WP did not recognize prover selection {unknown}"));
+            }
+        }
+    }
+
     /// The spans this server did not apply and no measurement excuses.
     pub fn unreproduced(&self) -> Vec<&Span> {
         self.spans
             .iter()
             .filter(|s| matches!(s.kind, SpanKind::Unreproduced(_) | SpanKind::Unsupported(_)))
             .collect()
+    }
+
+    pub fn validate_run(&self, expect: &RecipeExpect) -> Result<(), InterpretError> {
+        let settings = &self.settings;
+        if !settings.wp && settings.functions.is_empty() && settings.prop.as_ref().is_none_or(String::is_empty) {
+            return Err(InterpretError("the vector must enable WP with -wp or a WP selection".to_string()));
+        }
+        if settings.files.is_empty() {
+            return Err(InterpretError("the vector names no source file after deviations".to_string()));
+        }
+        let incompatible = match settings.smoke {
+            true if expect.min_goals.is_some() => Some(("min_goals", "smoke")),
+            false if expect.unreachable.is_some() => Some(("unreachable", "proof")),
+            _ => None,
+        };
+        if let Some((field, mode)) = incompatible {
+            return Err(InterpretError(format!("expect.{field} does not apply to a {mode} run")));
+        }
+        Ok(())
     }
 }
 
@@ -121,7 +148,7 @@ const CPP_OPTION: &str = "-cpp-extra-args";
 /// carries its value in the same token.
 fn arity(option: &str) -> Option<usize> {
     match option {
-        "-wp" | "-wp-rte" | "-wp-smoke-tests" | "-wp-no-smoke-dead-call"
+        "-wp" | "-no-wp" | "-wp-rte" | "-wp-smoke-tests" | "-wp-no-smoke-dead-call"
         | "-warn-unsigned-overflow" | "-warn-unsigned-downcast" | "-warn-invalid-pointer"
         | "-no-warn-unaligned-pointer" => Some(0),
         "-machdep" | "-wp-prover" | "-wp-timeout" | "-wp-model" | "-wp-prop" | "-wp-fct"
@@ -143,6 +170,49 @@ pub fn resolve_path(root: &str, path: &str) -> String {
 
 fn split_list(text: &str) -> Vec<String> {
     text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+/// True when a comma list has an entry with nothing in it. Frama-C does not
+/// drop such an entry the way a plain split would: an empty prover name turns
+/// proving off, an empty property name selects no goal and an empty function
+/// name aborts. A recipe cannot claim to have applied what it normalized.
+fn has_empty_entry(operand: &str) -> bool {
+    entries(operand).any(str::is_empty)
+}
+
+/// The entries of a WP list option, each with its leading blanks dropped.
+fn entries(operand: &str) -> impl Iterator<Item = &str> {
+    operand.split(',').map(str::trim_start)
+}
+
+fn apply_prover_list(provers: &mut Vec<String>, operand: &str) -> Option<&'static str> {
+    if operand.contains('\\')
+        || has_empty_entry(operand)
+        || entries(operand).any(|p| {
+            let name = p.strip_prefix(['+', '-']).unwrap_or(p);
+            name.is_empty() || name.starts_with(['+', '-', '@']) || name.starts_with(char::is_whitespace)
+        })
+    {
+        return Some("this prover list syntax cannot be reproduced");
+    }
+    // Frama-C applies additions and removals to the accumulated list, using
+    // case-sensitive string equality for a removal before resolving names.
+    // That list starts from WP's own default, which this interpreter does not
+    // model, so a removal can only be applied to what the vector itself added.
+    let mut accumulated = provers.clone();
+    for entry in entries(operand) {
+        if let Some(removed) = entry.strip_prefix('-') {
+            let before = accumulated.len();
+            accumulated.retain(|p| p != removed);
+            if accumulated.len() == before {
+                return Some("removing a prover the vector did not add cannot be reproduced");
+            }
+        } else {
+            accumulated.push(entry.strip_prefix('+').unwrap_or(entry).to_string());
+        }
+    }
+    *provers = accumulated;
+    None
 }
 
 /// The vector with each preprocessor argument split into its pieces, which is
@@ -195,7 +265,8 @@ fn apply_option(
     operand: &str,
 ) -> Result<Option<&'static str>, InterpretError> {
     match option {
-        "-wp" => {}
+        "-wp" => settings.wp = true,
+        "-no-wp" => settings.wp = false,
         "-wp-rte" => settings.rte = true,
         "-wp-smoke-tests" => settings.smoke = true,
         "-wp-no-smoke-dead-call" => settings.smoke_dead_call = false,
@@ -215,17 +286,32 @@ fn apply_option(
             }
             settings.timeout = Some(seconds);
         }
-        // Last wins, as Frama-C reads it; supersede_provers marks the earlier
-        // spans afterwards.
-        "-wp-prover" => settings.provers = split_list(operand),
+        "-wp-prover" => return Ok(apply_prover_list(&mut settings.provers, operand)),
         "-wp-prop" => {
+            if operand.contains('\\') || has_empty_entry(operand) {
+                return Ok(Some("property list escapes and empty entries cannot be reproduced"));
+            }
+            let names = entries(operand).collect::<Vec<_>>().join(",");
             settings.prop = Some(match settings.prop.take() {
-                Some(old) => format!("{old},{operand}"),
-                None => operand.to_string(),
+                Some(old) if !old.is_empty() => format!("{old},{names}"),
+                _ => names,
             });
         }
-        "-wp-fct" => settings.functions.extend(split_list(operand)),
-        "-inline-calls" => settings.inline_calls.extend(split_list(operand)),
+        "-wp-fct" => {
+            if operand.contains('\\')
+                || has_empty_entry(operand)
+                || entries(operand).any(|f| f.starts_with(['+', '-', '@']))
+            {
+                return Ok(Some("function list escapes, modifiers and empty entries cannot be reproduced"));
+            }
+            settings.functions.extend(entries(operand).map(String::from));
+        }
+        "-inline-calls" => {
+            if has_empty_entry(operand) {
+                return Ok(Some("an empty entry in an inline list cannot be reproduced"));
+            }
+            settings.inline_calls.extend(split_list(operand));
+        }
         "-no-warn-unaligned-pointer" => return Ok(Some("no setting on the socket route turns this check off")),
         "-wp-warn-key" => return Ok(Some("no setting on the socket route changes a warning category")),
         // arity() and this match name the same options; a mismatch is a defect
@@ -282,7 +368,9 @@ fn cpp_pieces(value: &str, root: &str, settings: &mut RunSettings) -> Vec<Span> 
         let piece = pieces[k];
         let (tokens, applied) = match piece {
             _ if piece.contains(['"', '\'']) => (vec![piece], false),
-            "-I" | "-D" if k + 1 < pieces.len() => (vec![piece, pieces[k + 1]], true),
+            "-I" | "-D" if k + 1 < pieces.len() && !pieces[k + 1].contains(['"', '\'']) => {
+                (vec![piece, pieces[k + 1]], true)
+            }
             _ if piece.len() > 2 && (piece.starts_with("-I") || piece.starts_with("-D")) => (vec![piece], true),
             _ => (vec![piece], false),
         };
@@ -301,19 +389,6 @@ fn cpp_pieces(value: &str, root: &str, settings: &mut RunSettings) -> Vec<Span> 
         spans.push(Span { tokens: tokens.into_iter().map(String::from).collect(), kind });
     }
     spans
-}
-
-/// Every -wp-prover span but the last is replaced by it.
-fn supersede_provers(spans: &mut [Ranged]) {
-    let provers: Vec<usize> = spans
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, s))| s.tokens.first().is_some_and(|t| t == "-wp-prover" || t.starts_with("-wp-prover=")))
-        .map(|(n, _)| n)
-        .collect();
-    for &n in provers.iter().take(provers.len().saturating_sub(1)) {
-        spans[n].1.kind = SpanKind::Superseded;
-    }
 }
 
 /// This server sets both unsigned checks from one switch, so a vector that
@@ -436,7 +511,6 @@ pub fn interpret(
         spans.push((Some((i, i + used)), Span { tokens: argv[i..i + used].to_vec(), kind }));
         i += used;
     }
-    supersede_provers(&mut spans);
     unsigned_pair(&settings, &mut spans);
     smoke_ignores_prop(&settings, &mut spans);
     mark_inert(&mut spans, argv, inert)?;
@@ -470,6 +544,7 @@ pub struct ExpectationFailure {
 
 pub const RECIPE_GOALS_UNPROVED: &str = "RECIPE_GOALS_UNPROVED";
 pub const RECIPE_GOALS_BELOW_FLOOR: &str = "RECIPE_GOALS_BELOW_FLOOR";
+pub const RECIPE_SMOKE_INCOMPLETE: &str = "RECIPE_SMOKE_INCOMPLETE";
 pub const RECIPE_UNREACHABLE_MISMATCH: &str = "RECIPE_UNREACHABLE_MISMATCH";
 pub const RECIPE_UNREACHABLE_UNMEASURED: &str = "RECIPE_UNREACHABLE_UNMEASURED";
 
@@ -502,7 +577,12 @@ pub fn check_expectations(expect: &RecipeExpect, smoke: bool, o: &Observed) -> V
         }
         return failures;
     }
-    if let Some(expected) = expect.unreachable {
+    if !o.complete {
+        failures.push(ExpectationFailure {
+            code: RECIPE_SMOKE_INCOMPLETE,
+            message: "the smoke probe did not complete".to_string(),
+        });
+    } else if let Some(expected) = expect.unreachable {
         match o.smoke_failed {
             None => failures.push(ExpectationFailure {
                 code: RECIPE_UNREACHABLE_UNMEASURED,
@@ -573,7 +653,6 @@ pub fn recipe_result(
         .map(|span| {
             let (kind, note) = match &span.kind {
                 SpanKind::Applied => ("applied", None),
-                SpanKind::Superseded => ("superseded", None),
                 SpanKind::Unreproduced(why) => ("unreproduced", Some(why)),
                 SpanKind::Unsupported(why) => ("unsupported", Some(why)),
                 SpanKind::Inert(measured) => ("inert", Some(measured)),

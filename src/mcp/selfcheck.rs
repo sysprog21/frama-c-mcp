@@ -60,6 +60,7 @@ pub const AST_UTILS_REQUESTS: &[AstUtilsSpec] = &[
     // probe is a registration check and touches nothing.
     ("plugins.ast-utils.getGoalCacheStats", ProbeKind::Get, true),
     ("plugins.ast-utils.execSetWpConfig", ProbeKind::Exec, true),
+    ("plugins.ast-utils.execStartRecipeProofs", ProbeKind::Exec, true),
     ("plugins.ast-utils.execAddAnnotation", ProbeKind::Exec, true),
     ("plugins.ast-utils.execAddGlobalAcsl", ProbeKind::Exec, true),
     ("plugins.ast-utils.execRemoveGlobalAcsl", ProbeKind::Exec, false),
@@ -298,6 +299,7 @@ fn probe_payload(request: &str) -> serde_json::Value {
             "acsl": "assigns \\nothing;"
         }),
         "plugins.ast-utils.execSetWpConfig" => json!({"model": "Typed+nocast"}),
+        "plugins.ast-utils.execStartRecipeProofs" => json!({"functions": null, "provers": [], "rte": false}),
         "plugins.ast-utils.execAddAnnotation" => json!({
             "function": "main",
             "kind": "spec",

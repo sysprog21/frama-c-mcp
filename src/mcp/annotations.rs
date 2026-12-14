@@ -924,6 +924,12 @@ impl FramaCMcpServer {
     }
 
     async fn rte_obligations_payload(&self, function: &str) -> Result<serde_json::Value, McpError> {
+        // The plug-in generates assertions before returning the obligations.
+        let _main_wp_guard = if function.contains(':') {
+            None
+        } else {
+            Some(self.main_wp_lock.lock().await)
+        };
         let resolved = self.resolve_client(function).await?;
         let result = resolved
             .client
@@ -1927,6 +1933,13 @@ impl FramaCMcpServer {
         // caller already knows, and reporting it beside the real failure buries
         // the one finding that matters.
         let dry_run = params.dry_run;
+        // Keep main AST mutations outside a proof transaction. A recipe's
+        // freshly loaded annotations are part of the command it reproduces.
+        let _main_wp_guard = if !dry_run && !require_sandbox {
+            Some(self.main_wp_lock.lock().await)
+        } else {
+            None
+        };
         let attempted = ghosts.len();
         let (ghost_results, ghost_failures) =
             self.apply_ghost_entries(&target, ghosts, dry_run).await;

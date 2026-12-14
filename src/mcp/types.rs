@@ -461,6 +461,14 @@ pub struct RunWpParams {
     pub verify_profile: Option<String>,
 }
 
+impl RunWpParams {
+    /// True for a run the recipe path started: it owns a fresh process, so
+    /// the session defaults and environment fallbacks do not apply to it.
+    pub fn is_recipe(&self) -> bool {
+        self.recipe_identity.is_some()
+    }
+}
+
 // Default is derived so callers can name the two or three fields they care
 // about and spread the rest. Every field is an Option, so spelling all twenty
 // out by hand carried no information, and adding one broke every hand-written

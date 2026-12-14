@@ -343,6 +343,7 @@ impl FramaCMcpServer {
                     model: params.model.as_deref(),
                     functions: &functions,
                     dead_call: true,
+                    native_defaults: false,
                     run: &response["effective_wp_config"],
                 },
             )
@@ -1208,6 +1209,9 @@ pub struct SmokeProbeRequest<'a> {
     /// the dead-call goals so that only unreachable code is counted.
     pub dead_call: bool,
 
+    /// Recipe probes inherit WP's own defaults for omitted options.
+    pub native_defaults: bool,
+
     /// The proof run's effective_wp_config, which the probe reads its provers,
     /// timeout and parallelism off.
     pub run: &'a serde_json::Value,
@@ -1217,9 +1221,9 @@ pub struct SmokeProbeRequest<'a> {
 ///
 /// A separate process for the reason the memory-model probe below gives, plus
 /// one of its own: setting -wp-smoke-tests on the main instance would add
-/// smoke goals to any other run there for as long as it stayed set. Cache off,
-/// because a replayed smoke verdict says nothing about the program this run
-/// holds.
+/// smoke goals to any other run there for as long as it stayed set. Ordinary
+/// probes disable the cache to get a fresh verdict. Recipes inherit native
+/// WP settings wherever their vector is silent.
 pub async fn run_wp_smoke_probe(
     frama_c_path: &str,
     probe: SmokeProbeRequest<'_>,
@@ -1231,6 +1235,7 @@ pub async fn run_wp_smoke_probe(
         model,
         functions,
         dead_call,
+        native_defaults,
         run,
     } = probe;
 
@@ -1252,7 +1257,7 @@ pub async fn run_wp_smoke_probe(
                 .join(",")
         })
         .filter(|provers| !provers.is_empty())
-        .unwrap_or_else(|| default_wp_provers().to_string());
+        .or_else(|| (!native_defaults).then(default_wp_provers));
     let timeout = run
         .pointer("/timeout_seconds/effective")
         .and_then(serde_json::Value::as_u64);
@@ -1270,16 +1275,16 @@ pub async fn run_wp_smoke_probe(
     if let Some(path) = &report_path {
         args.extend(["-wp-report-json".to_string(), path.display().to_string()]);
     }
-    args.extend([
-        "-wp".to_string(),
-        "-wp-smoke-tests".to_string(),
-        "-wp-cache".to_string(),
-        "none".to_string(),
-        "-wp-prover".to_string(),
-        provers.clone(),
-        "-wp-timeout".to_string(),
-        timeout.unwrap_or(10).to_string(),
-    ]);
+    args.extend(["-wp".to_string(), "-wp-smoke-tests".to_string()]);
+    if !native_defaults {
+        args.extend(["-wp-cache".to_string(), "none".to_string()]);
+    }
+    if let Some(provers) = &provers {
+        args.extend(["-wp-prover".to_string(), provers.clone()]);
+    }
+    if let Some(timeout) = timeout.or_else(|| (!native_defaults).then_some(10)) {
+        args.extend(["-wp-timeout".to_string(), timeout.to_string()]);
+    }
     if !dead_call {
         args.push("-wp-no-smoke-dead-call".to_string());
     }

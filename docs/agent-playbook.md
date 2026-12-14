@@ -506,8 +506,10 @@ not evidence about the one it is filed under.
 When the project registers a recipe profile, run a native command of it with
 `run_wp {verify_profile, run}` and read the `recipe` block, not only the goals:
 `evidence` says whether the run counts for that command, `unreproduced_options`
-lists what this server could not apply (such a run is exploratory), and
-`verdict.failures` names a failed gate by code. A recipe run is never stored as
+lists what this server could not apply and no recorded measurement excuses
+(such a run is exploratory), and `verdict.failures` names a failed gate by
+code. Options excused as inert omissions are listed apart and keep the
+evidence; a deviation from the native vector does not. A recipe run is never stored as
 a conclusion yet.
 
 `store_function_conclusion {verify_profile}` is what carries the target into

@@ -40,7 +40,7 @@ pub struct RecipeExpect { pub min_goals: Option<u32>,
                           pub unreachable: Option<u32> }
 pub struct ParsedProfiles { pub legacy: BTreeMap<String, VerificationProfile>,
                             pub recipe: BTreeMap<String, RecipeProfile> }
-pub fn parse_verification_profiles(&Value) -> Result<ParsedProfiles, String>
+pub fn parse_profile_registry(&Value) -> Result<ParsedProfiles, String>
 ```
 
 `SessionState` gains `recipe_profiles: BTreeMap<String, RecipeProfile>`,
@@ -89,9 +89,10 @@ Error handling: every refusal is `invalid_params` naming
 
 ```
 pub struct Span { pub tokens: Vec<String>, pub kind: SpanKind }  // ordered
-pub enum SpanKind { Applied, Superseded, Unreproduced(String), Inert(String), Unsupported(String) }
+pub enum SpanKind { Applied, Unreproduced(String), Inert(String), Unsupported(String) }
 pub struct Interpreted { pub settings: RunSettings, pub spans: Vec<Span> }
 pub struct RunSettings {
+    pub wp: bool,
     pub files: Vec<String>, pub include_paths: Vec<String>,
     pub defines: Vec<String>, pub machdep: Option<String>,
     pub inline_calls: Vec<String>,
@@ -107,17 +108,16 @@ pub fn interpret(argv: &[String], root: &str, inert: &[InertOmission])
 ```
 
 `interpret` is fallible: a known option with a missing operand, a repeated
-single-valued option with a different value where the later does not win
-(only `-wp-prover` is last-wins), or an operand that is itself an option, is an
+single-valued option with a different value, or an operand that is itself an option, is an
 `InterpretError` naming the token. A single left-to-right pass; each option
 consumes exactly its arity, so an operand is never read as a source file.
 
 | Option (arity) | Effect |
 |---|---|
 | `-machdep X` (1) | machdep |
-| `-wp` (0) | consumed |
+| `-wp` / `-no-wp` (0) | explicitly enables or disables WP; a function or property selection also activates WP |
 | `-wp-rte` (0) | rte = true |
-| `-wp-prover L` (1) | provers = comma split; the last occurrence wins, earlier ones stay in their span as Applied-superseded (sched-smoke repeats it) |
+| `-wp-prover L` (1) | append the comma-separated provers from each occurrence |
 | `-wp-timeout N` (1) | timeout; absent means None |
 | `-wp-model M` (1) | model |
 | `-wp-prop=P`, `-wp-prop P` | prop |
@@ -125,7 +125,7 @@ consumes exactly its arity, so an operand is never read as a source file.
 | `-wp-smoke-tests` (0) | smoke = true |
 | `-wp-no-smoke-dead-call` (0) | smoke_dead_call = false |
 | `-inline-calls L` (1) | inline_calls |
-| `-cpp-extra-args=S` | S split shell-style into sub-spans: `-I d`/`-Id` to include_paths, `-DX` to defines; `-include`, `-std` and anything else Unsupported |
+| `-cpp-extra-args=S` | S split on whitespace into sub-spans: `-I d`/`-Id` to include_paths, `-DX` to defines; a piece carrying a quote, `-include`, `-std` and anything else is Unsupported (no shell-style quoting is read) |
 | `-warn-unsigned-overflow` / `-warn-unsigned-downcast` | each its own setting; the server sets both from one switch, so exactly one of them present is Unreproduced |
 | `-warn-invalid-pointer` (0) | warn_invalid_pointer |
 | `-no-warn-unaligned-pointer` (0) | Unreproduced, or Inert when listed |
@@ -137,9 +137,8 @@ Defaults when absent are settings, not omissions (architecture decision 7):
 unsigned and pointer switches false, `smoke_dead_call` true, `timeout` None.
 A proof run with no `-wp-timeout` takes Frama-C's own WP default, which
 `frama-c -wp-help` on 33.0 states as 2 seconds (confirmed at step 4) and which a
-freshly spawned main instance uses; the result prints it as "default". A smoke
-run with none uses the probe's own 10 seconds, also printed, so the two
-defaults differ and the result must say which applied.
+freshly spawned main instance uses. A smoke recipe also inherits the native
+timeout. Both record the default under `defaults_applied`.
 
 A `-wp-prop` token on a smoke run is Inert only when the run lists it with its
 measurement (architecture decision 12); otherwise it is Unreproduced.
@@ -153,7 +152,7 @@ for any one-operand option (`-wp-timeout=7`); a repeated single-valued option
 with a different value is an error; an inert omission naming an applied option,
 or tokens inside a preprocessor argument, is an error; the separate
 `-wp-prop X` form with an operand starting with a dash is an error (the `=`
-form carries it); `-wp-prover` spans before the last are `Superseded`. No token is
+form carries it). Each `-wp-prover` occurrence contributes to one accumulated list. No token is
 dropped, reordered or duplicated. Pure: no I/O, no locks.
 
 Paths: relative paths resolve against `root`; absolute paths pass through
@@ -193,9 +192,14 @@ pub(super) async fn run_recipe(&self, params: RunWpParams)
     -> Result<CallToolResult, McpError>
 ```
 
-`run_wp` dispatches to it first: `if params.run.is_some() || the name is a
-recipe profile { return self.run_recipe(params).await; }`, before it takes any
-lock, so the recipe path owns its own lock sequence.
+`run_wp` dispatches to it after the three calls it answers without a main run
+(a sandbox target, a sandbox target with a verify_profile, and a cancel) and
+before it applies a profile or takes any lock: `if params.run.is_some() {
+return self.run_recipe(params).await; }`. A recipe request therefore does not
+bypass the sandbox refusal or the cancel, and the recipe path owns its own lock
+sequence. The pair verify_profile and run names a native
+command; a verify_profile that names a recipe without run is refused with a
+message saying so.
 
 1. Pre-load validation (no state changes; refusal on any failure):
    look up the profile in `recipe_profiles` and the run by name; refuse a
@@ -211,9 +215,10 @@ lock, so the recipe path owns its own lock sequence.
    the reason; a half-loaded project is left poisoned, which the next call
    already handles.
 3. Proof run (settings.smoke == false): fill `RunWpParams` (functions, model,
-   prover string, timeout, prop) and call `run_wp_locked`. The legacy
-   `AppliedProfile` is not used: the floor is evaluated in M4 on
-   `goals_owned_by(goals, functions)`.
+   provers, timeout, prop) and call `run_wp_locked`, which schedules through
+   `execStartRecipeProofs`. The legacy `AppliedProfile` is not used: the floor
+   is evaluated in M4 on the whole recipe receipt plus the CFG obligation
+   counts the plug-in reports before Frama-C 33.
 4. Smoke run (settings.smoke == true): `run_recipe_smoke` prints the session AST
    through the helper the check path uses, builds the probe's run value from
    the settings (provers, timeout or the default), and calls
@@ -233,12 +238,20 @@ boundary or the core process):
 - The recipe identity reaches the receipt through an internal, skipped
   `RunWpParams.recipe_identity`, copied into the response before the receipt is
   built; the observed numbers and the verdict stay beside the receipt.
-- Where the vector is silent a proof run uses WP's own model, prover and
-  timeout (Typed, alt-ergo, 2 seconds), set explicitly so the run does not
-  inherit this server's defaults, and the result lists them as
-  `defaults_applied`.
-- Goals are counted over the whole receipt, not scoped by function: the run
-  starts in a fresh process, so the goal table holds this run's goals only.
+- A proof recipe schedules goals through WP's batch selector via
+  `execStartRecipeProofs`. It uses the vector's function and property filters,
+  RTE switch, and native prover list. The plug-in restores the previous RTE
+  and prover parameters when the request ends.
+- Recipes leave the prover and the cache to WP where the vector is silent. The
+  prover default is recorded as `"native"` because Frama-C can choose a
+  fallback when Alt-Ergo is unavailable. The timeout (2 seconds) and the model
+  (Typed) are the executor's explicit statement of WP's documented defaults,
+  and the result lists them under defaults_applied. A smoke recipe lets Frama-C resolve that default by omitting
+  `-wp-prover` from the probe command.
+- The goal count comes from the whole receipt. In Frama-C 32.1 the receipt
+  also records `reported.recipe_cfg_counts` for the CFG obligations that WP
+  counts in batch mode outside the socket goal table. A fresh process holds
+  only the goals generated by the recipe's selection.
 - A recipe receipt is refused by `store_function_conclusion` (section 6).
 
 ### 4.3 `inline_calls` consumers
@@ -269,22 +282,23 @@ per consumer:
 pub struct Observed {
     pub complete: bool,           // result line seen, drain finished, not cancelled
     pub goals: usize, pub valid: usize,
-    pub smoke_failed: Option<usize>,          // the probe's failed list length
+    pub smoke_failed: Option<usize>,          // the probe's total minus passed
     pub smoke_unreachable_classified: Option<usize>,
 }
-pub struct RecipeVerdict { pub reproduced: bool, pub gate: bool,
-                           pub failures: Vec<ExpectationFailure> }
 pub fn check_expectations(expect: &RecipeExpect, smoke: bool, o: &Observed)
-    -> RecipeVerdict
+    -> Vec<ExpectationFailure>
+// reproduced and gate are fields of the result recipe_result assembles
 ```
 
 - Proof run: `!o.complete` or `o.valid != o.goals` gives `RECIPE_GOALS_UNPROVED`;
   `o.goals < min_goals` gives `RECIPE_GOALS_BELOW_FLOOR`.
-- Smoke run: `smoke_failed == None` (probe not run, no summary, cannot
+- Smoke run: `!o.complete` (the probe did not run to the end) gives
+  `RECIPE_SMOKE_INCOMPLETE`; `smoke_failed == None` (no summary, cannot
   classify) gives `RECIPE_UNREACHABLE_UNMEASURED`; otherwise a mismatch with
   `expect.unreachable` gives `RECIPE_UNREACHABLE_MISMATCH`. The classified
   count is reported beside it. An expected zero needs `Some(0)`.
-- `gate` is true when `failures` is empty. `reproduced` is true when no span is
+- `gate` is true when the run executed and `failures` is empty, so a failed
+  load is never a passing gate. `reproduced` is true when no span is
   Unreproduced or Unsupported and no deviation applied.
 
 Whether the probe's failed list equals the native five on sched-smoke is
@@ -364,4 +378,5 @@ patch (a target that prints the same JSON from the Makefile), not applied.
   loaded project unchanged; a model change between two recipe runs in one
   session (Bytes then Typed+cast) completes; a smoke run reports the probe's
   failed count and an expected zero without an observation is unmeasured.
-- Replay (recorded in the test report): the six pilot runs.
+- Replay (recorded in the test report): five of the six pilot runs. The scope
+  check on sched-pop was not run.
