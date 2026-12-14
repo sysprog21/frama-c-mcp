@@ -302,7 +302,7 @@ and parse_primary ls lookup loc =
         | TkRBracket -> ()
         | _ -> failwith (Printf.sprintf
                  "parse error: expected ']' at position %d" ls.pos));
-       (match Ast_types.unroll_node vi.vtype with
+       (match Ast_utils_compat.ty_unroll_node vi.vtype with
         | TArray _ ->
           Cil.new_exp ~loc (Lval (Var vi, Index (idx, NoOffset)))
         | TPtr _ ->

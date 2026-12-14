@@ -65,6 +65,21 @@ pub enum FramaCError {
     SymbolNotFound(String),
 }
 
+impl FramaCError {
+    pub(crate) fn is_missing_request(&self) -> bool {
+        match self {
+            Self::Rejected { .. } => true,
+            Self::ServerError { msg, .. } => {
+                let lower = msg.to_ascii_lowercase();
+                ["unknown request", "request not found", "unbound request"]
+                    .iter()
+                    .any(|phrase| lower.contains(phrase))
+            }
+            _ => false,
+        }
+    }
+}
+
 pub fn structured_error_data(
     kind: &str,
     message: impl Into<String>,

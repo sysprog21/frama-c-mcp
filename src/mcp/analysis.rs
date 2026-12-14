@@ -4,7 +4,7 @@ use super::*;
 
 // The gap machinery, which used to be 900 lines of this file.
 use super::checkgaps::*;
-use super::receipt::trim_receipt_goals;
+use super::receipt::{isolated_receipt_has_no_goals, trim_receipt_goals, CHECK_ISOLATED_NO_GOALS};
 // The verdict predicates, which used to be 583 more.
 use super::verdicts::*;
 
@@ -262,7 +262,7 @@ pub const EVA_READBACK_REQUESTS: &[(&str, &str)] = &[
     ),
     (
         "partition_history",
-        "kernel.parameters.getEvaPartitionHistory",
+        EVA_PARTITION_HISTORY,
     ),
     ("auto_loop_unroll", "kernel.parameters.getEvaAutoLoopUnroll"),
     ("min_loop_unroll", "kernel.parameters.getEvaMinLoopUnroll"),
@@ -284,6 +284,15 @@ pub const EVA_READBACK_REQUESTS: &[(&str, &str)] = &[
         "kernel.parameters.getEvaOctagonThroughCalls",
     ),
 ];
+
+const EVA_PARTITION_HISTORY: &str = "kernel.parameters.getEvaPartitionHistory";
+pub(super) const EVA_PARTITION_PATH: &str = "kernel.parameters.getEvaPartitionPath";
+
+/// Selenium registers the renamed getter and keeps the old CLI spelling as a
+/// deprecated alias. Both getters return the same integer where registered.
+pub(super) fn eva_readback_replacement(request: &str) -> Option<&'static str> {
+    (request == EVA_PARTITION_HISTORY).then_some(EVA_PARTITION_PATH)
+}
 
 /// The goal and alarm arrays as check reports them: summarized unless the
 /// caller asked for "full". Taken by value, because the full arrays are the
@@ -347,6 +356,8 @@ pub struct ProgramFactInputs<'a> {
     /// The proof run's effective_wp_config, so the mutants are proved under
     /// the model and provers of the proof they are compared with.
     pub wp_config: &'a serde_json::Value,
+    /// Audit allocation clauses after a successful WP step.
+    pub audit_allocation: bool,
 }
 
 /// What program_facts hands back to check.
@@ -364,6 +375,19 @@ pub struct ProgramFacts {
 /// depends on a global another function set is never raised.
 pub fn eva_lib_entry(main_function: &str) -> bool {
     main_function != "main"
+}
+
+async fn read_eva_option(client: &FramaCClient, request: &str) -> Result<serde_json::Value, String> {
+    let result = client.get(request, json!(null)).await;
+    let (Err(error), Some(replacement)) = (&result, eva_readback_replacement(request)) else {
+        return result.map_err(|error| error.to_string());
+    };
+    if !error.is_missing_request() {
+        return Err(error.to_string());
+    }
+    client.get(replacement, json!(null)).await.map_err(|fallback_error| {
+        format!("{request}: {error}; {replacement}: {fallback_error}")
+    })
 }
 
 /// What EVA actually ran with, read back rather than asserted.
@@ -385,9 +409,10 @@ pub fn eva_lib_entry(main_function: &str) -> bool {
 async fn read_effective_eva_options(client: &FramaCClient) -> serde_json::Value {
     let mut effective = serde_json::Map::new();
     for (key, request) in EVA_READBACK_REQUESTS {
-        let value = match client.get(request, json!(null)).await {
+        let result = read_eva_option(client, request).await;
+        let value = match result {
             Ok(value) => value,
-            Err(error) => json!({"unavailable": error.to_string()}),
+            Err(error) => json!({"unavailable": error}),
         };
         effective.insert((*key).to_string(), value);
     }
@@ -430,18 +455,26 @@ async fn get_eva_callers(
     client: &FramaCClient,
     declaration: &str,
 ) -> Result<serde_json::Value, FramaCError> {
-    match client
+    let mut callers = match client
         .get("plugins.eva.ast.getCallers", json!(declaration))
         .await
     {
-        Ok(value) => Ok(value),
-        Err(FramaCError::Rejected { .. }) => {
-            client
-                .get("plugins.eva.general.getCallers", json!(declaration))
-                .await
+        Err(error) if error.is_missing_request() => {
+            client.get("plugins.eva.general.getCallers", json!(declaration)).await
         }
-        Err(err) => Err(err),
+        other => other,
+    }?;
+    // Arsenic exposes stmt.sid as "rank". Selenium removes the field but
+    // still carries the same sid in the statement-start marker.
+    for row in callers.as_array_mut().into_iter().flatten() {
+        let rank = row["stmt"].as_str()
+            .and_then(|marker| bare_marker(marker).strip_prefix("#k"))
+            .and_then(|sid| sid.parse::<u64>().ok());
+        if let Some(rank) = rank.filter(|_| row.get("rank").is_none()) {
+            row["rank"] = json!(rank);
+        }
     }
+    Ok(callers)
 }
 
 pub fn tool_result_json(result: CallToolResult) -> serde_json::Value {
@@ -932,6 +965,29 @@ pub fn retain_selected_goals(goals: &mut Vec<serde_json::Value>, selection: &[St
     });
 }
 
+/// What a run's goals are trimmed to before they are reported: the functions
+/// the call named, the properties its filter selected, and any global goal
+/// explicitly selected by that filter.
+#[derive(Clone, Copy)]
+pub struct GoalScope<'a> {
+    pub functions: Option<&'a [String]>,
+    pub properties: Option<&'a [String]>,
+}
+
+impl GoalScope<'_> {
+    pub fn trim(&self, goals: &mut Vec<serde_json::Value>) {
+        if let Some(selection) = self.properties {
+            retain_selected_goals(goals, selection);
+        }
+        if let Some(functions) = self.functions {
+            goals.retain(|goal| match goal["fct"].as_str() {
+                Some(name) => functions.iter().any(|function| function == name),
+                None => self.properties.is_some(),
+            });
+        }
+    }
+}
+
 /// The keys of the property rows a WP prop filter selects; see
 /// select_prop_markers for the syntax.
 pub fn select_prop_rows(rows: &[&serde_json::Value], prop: &str) -> Vec<String> {
@@ -1005,7 +1061,7 @@ struct WpRunSubject {
 ///
 /// The guard goes back to the caller. Dropping it removes the directory, so a
 /// caller that needs the file to outlive one statement has to hold it.
-fn write_ast_source_file(
+pub(crate) fn write_ast_source_file(
     source: &str,
     prefix: &str,
 ) -> Result<(String, tempfile::TempDir), McpError> {
@@ -1037,7 +1093,7 @@ fn write_ast_source_file(
 /// running under the old set while the loaded project uses the new one. Every
 /// field dropped is named below with why, so adding one is a decision rather
 /// than an omission.
-fn printed_source_options(options: &ProjectLoadOptions) -> ProjectLoadOptions {
+pub fn printed_source_options(options: &ProjectLoadOptions) -> ProjectLoadOptions {
     let ProjectLoadOptions {
         machdep,
 
@@ -1069,6 +1125,10 @@ fn printed_source_options(options: &ProjectLoadOptions) -> ProjectLoadOptions {
         // Printed into the AST the probe re-reads, like the other
         // force-includes, so nothing to carry.
         builtin_models: _,
+
+        // Dropped: the printed AST no longer contains the inlined function, so
+        // passing the option again makes Frama-C abort on a missing name.
+        inline_calls: _,
     } = options;
 
     ProjectLoadOptions {
@@ -1521,6 +1581,68 @@ fn mark_cancelled_mid_run(tasks: &mut serde_json::Value) {
     }
 }
 
+pub(super) struct WpProofProgress {
+    pub tasks: serde_json::Value,
+    pub diagnostics: Vec<serde_json::Value>,
+    budget: Duration,
+    cancel_epoch: Option<u64>,
+}
+
+impl WpProofProgress {
+    pub async fn drain(
+        client: &FramaCClient,
+        params: &RunWpParams,
+        diagnostics: Vec<serde_json::Value>,
+        cancel_epoch: Option<u64>,
+    ) -> Result<Self, McpError> {
+        let budget = params
+            .drain_timeout_seconds
+            .map(|seconds| Duration::from_secs(seconds.min(WP_DRAIN_BUDGET.as_secs())))
+            .unwrap_or(WP_DRAIN_BUDGET);
+        let tasks = drain_wp_tasks(client, budget).await?;
+        Ok(Self { tasks, diagnostics, budget, cancel_epoch })
+    }
+
+    fn drained(&self) -> bool {
+        self.tasks["drained"] == true
+    }
+
+    fn check_cancelled(&mut self, server: &FramaCMcpServer) {
+        if self.cancel_epoch.is_some_and(|epoch| {
+            epoch != server.wp_cancel_epoch.load(std::sync::atomic::Ordering::SeqCst)
+        }) {
+            mark_cancelled_mid_run(&mut self.tasks);
+        }
+    }
+
+    async fn prove_and_fetch(
+        &mut self,
+        client: &FramaCClient,
+        markers: Option<&[String]>,
+    ) -> Result<Vec<serde_json::Value>, McpError> {
+        self.diagnostics.extend(start_wp_proofs(client, markers).await?);
+        // A later drain describes the later queue only. What the earlier
+        // selection could not schedule stays true of the run, so it is
+        // carried over rather than lost with the replaced status.
+        let carried: Vec<_> = ["property_selection_incomplete", "unresolved_properties"]
+            .into_iter()
+            .filter_map(|key| self.tasks.get(key).map(|value| (key, value.clone())))
+            .collect();
+        self.tasks = drain_wp_tasks(client, self.budget).await?;
+        for (key, value) in carried {
+            self.tasks[key] = value;
+        }
+        fetch_wp_goals(client).await
+    }
+}
+
+struct WpTimeoutRetry<'a> {
+    params: &'a RunWpParams,
+    provers: Option<&'a Vec<String>>,
+    markers: Option<&'a [String]>,
+    scope: GoalScope<'a>,
+}
+
 /// Fold each verification condition together with the goal it belongs to.
 ///
 /// A VC and a goal are two views of one obligation: the VC carries the
@@ -1528,7 +1650,7 @@ fn mark_cancelled_mid_run(tasks: &mut serde_json::Value) {
 /// reports it under. A VC with no matching goal still gets a prover result and
 /// a classification, so a caller reading one list is not left guessing which
 /// half is missing.
-fn enrich_vcs_with_goals(
+pub fn enrich_vcs_with_goals(
     vcs: &mut [serde_json::Value],
     function_marker: Option<&str>,
     function: &str,
@@ -1615,6 +1737,15 @@ fn enrich_vcs_with_goals(
                     obj.entry("failure_classification".to_string())
                         .or_insert(classification);
                 }
+            }
+        }
+
+        // Only where a failure_classification is owed, so a proved VC pays
+        // nothing for it.
+        if goal_needs_failure_classification(vc) {
+            let triage = vc_triage(vc);
+            if let Some(obj) = vc.as_object_mut() {
+                obj.entry("triage".to_string()).or_insert(triage);
             }
         }
     }
@@ -1744,9 +1875,14 @@ pub fn profile_matches_loaded_project(
         unsigned_rte_skipped,
         pointer_rte_requested,
         builtin_models,
+        inline_calls,
     } = options;
 
     compilation_database.is_none()
+
+        // A legacy profile has no way to declare inlining, so a load that
+        // inlines is not described by one. Recipes carry their own evidence.
+        && inline_calls.is_empty()
         && (profile.sources.is_empty() || profile.sources == files)
         && &profile.include_paths == include_paths
         && &profile.defines == defines
@@ -1847,13 +1983,14 @@ impl FramaCMcpServer {
         wanted: WantedAnalyses,
         function: Option<&str>,
         wp_goals: &serde_json::Value,
+        audit_lemmas: bool,
         incomplete: &mut Vec<serde_json::Value>,
     ) -> Result<Option<serde_json::Value>, McpError> {
         if !wanted.wp || wanted.eva {
             return Ok(None);
         }
         let table = self.eva_alarms_payload(function, None, None).await?;
-        incomplete.extend(unreviewed_assumption_gaps(&table, wp_goals));
+        incomplete.extend(unreviewed_assumption_gaps(&table, wp_goals, audit_lemmas));
         Ok(Some(table))
     }
 }
@@ -2253,6 +2390,10 @@ impl FramaCMcpServer {
             Ok(result) => tool_result_json(result),
             Err(error) => check_step_error(&error),
         };
+        // A failed call or a batch subprocess cannot supply fresh socket rows.
+        if check_step_failed(&wp) || super::wpcli::is_isolated_wp_run(&wp) {
+            return (wp, serde_json::Value::Null);
+        }
         if keep_full_receipt {
             self.restore_full_wp_receipt(&mut wp).await;
         }
@@ -2322,6 +2463,9 @@ impl FramaCMcpServer {
         let mut payload = json!({
             "schema": CHECK_SCHEMA,
             "verdict": "incomplete",
+
+            // Nothing was analyzed, so no pointer formation was checked.
+            "rte_coverage": crate::mcp::server::rte_coverage(false),
             "incomplete_guidance": incomplete_guidance(&incomplete),
             "incomplete": incomplete,
 
@@ -2506,6 +2650,19 @@ impl FramaCMcpServer {
         if let Some(smoke_probe) = smoke_probe {
             response["smoke_probe"] = smoke_probe;
         }
+        if rte {
+            let (findings, unavailable) = match client
+                .get("plugins.ast-utils.getGuaranteedRte", json!(probe_functions))
+                .await
+            {
+                Ok(serde_json::Value::Array(findings)) => (findings, None),
+                Ok(_) => (Vec::new(), Some("Invalid guaranteed RTE response from ast-utils.".into())),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            };
+            if let Some(gap) = rte_diagnostic_gap(findings, unavailable) {
+                response["rte_diagnostic_gap"] = gap;
+            }
+        }
 
         self.attach_run_wp_receipt(
             client,
@@ -2651,6 +2808,8 @@ impl FramaCMcpServer {
                         rte,
                         model: probe_model,
                         functions,
+                        dead_call: true,
+                        native_defaults: false,
                         run: &response["effective_wp_config"],
                     },
                 )
@@ -2749,7 +2908,7 @@ impl FramaCMcpServer {
     /// another, so the first answer is stale by the time the lock is held. The
     /// message is long enough that stating it twice made the second check read
     /// as a different rule.
-    async fn refuse_run_wp_while_project_locked(&self) -> Result<(), McpError> {
+    pub(super) async fn refuse_run_wp_while_project_locked(&self) -> Result<(), McpError> {
         if *self.project_locked.read().await {
             return Err(project_locked_error(
                 "run_wp",
@@ -2922,6 +3081,7 @@ impl FramaCMcpServer {
             }));
         }
         gaps.extend(wp_message_gaps(messages, model));
+        gaps.extend(input_wp.get("rte_diagnostic_gap").cloned());
 
         // Not from the drain, though it took a measurement to learn that. WP
         // emits its memory-model hypotheses from the batch entry point, and the
@@ -2985,7 +3145,7 @@ impl FramaCMcpServer {
 
     /// What check learns about the program rather than about the proof run:
     /// SV-COMP harness encoding, thread creation, pinned properties, contract
-    /// mutants and the recursive logic WP will assume.
+    /// mutants, recursive logic assumptions and allocation clauses.
     ///
     /// One step because they share an input and a position. Each reads the
     /// program as the run left it, after every analysis, and the pins and the
@@ -2997,6 +3157,7 @@ impl FramaCMcpServer {
             mutants,
             function,
             wp_config,
+            audit_allocation,
         } = input;
         let pins = pins.filter(|pins| !pins.is_empty());
         let (harness, threads) = {
@@ -3044,11 +3205,58 @@ impl FramaCMcpServer {
             serde_json::Value::Null
         };
         gaps.extend(contract_mutant_gaps(&mutant_probe));
+        // Keep the recursive logic query before the allocation property reload.
+        let assumed_definitions = self.assumed_definitions_payload().await;
+        if audit_allocation {
+            match self.allocation_clause_evidence(function).await {
+                Ok(allocation) => gaps.extend(allocation),
+                Err(error) => gaps.push(allocation_evidence_unavailable(error.to_string())),
+            }
+        }
         ProgramFacts {
             gaps,
             mutant_probe,
-            assumed_definitions: self.assumed_definitions_payload().await,
+            assumed_definitions,
         }
+    }
+
+    /// Inspect the allocation clauses of the selected functions and direct
+    /// callees. This evidence is needed when WP drops a clause silently.
+    async fn allocation_clause_evidence(
+        &self,
+        function: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, McpError> {
+        let client = self.require_client().await?;
+        let properties = reload_fetch(
+            &client,
+            "kernel.properties.reloadStatus",
+            "kernel.properties.fetchStatus",
+        ).await?;
+        let gaps = allocation_clause_gaps(&properties, None);
+        let Some(function) = function.filter(|_| !gaps.is_empty()) else {
+            return Ok(gaps);
+        };
+
+        let context = client.get("plugins.ast-utils.getContractContext", json!(function))
+            .await.map_err(McpError::from)?;
+        let callees = context["callees"].as_array().ok_or_else(|| {
+            McpError::internal_error("ast-utils did not return the selected function's callees", None)
+        })?;
+        let names = callees.iter().filter_map(|callee| callee["function"].as_str());
+        let state = self.state.read().await;
+        let names = std::iter::once(function).chain(names).collect::<Vec<_>>();
+        let markers = names.iter()
+            .filter_map(|name| state.resolve_function(name))
+            .map(|info| info.declaration.as_str())
+            .filter(|marker| !marker.is_empty())
+            .collect::<Vec<_>>();
+        let mut gaps = allocation_clause_gaps(&properties, Some(&markers));
+        if context["callee_resolution_complete"] != true || markers.len() != names.len() {
+            gaps.push(allocation_evidence_unavailable(
+                "Some call targets lack a declaration in the selected scope and the program states allocation clauses.",
+            ));
+        }
+        Ok(gaps)
     }
 
     /// PINNED_PROPERTY_* for check's pins, against the property table as it
@@ -3108,10 +3316,21 @@ impl FramaCMcpServer {
         &self,
         client: &FramaCClient,
         params: &RunWpParams,
+        rte_enabled: bool,
     ) -> Result<WpProofTargets, McpError> {
         let targets = self
             .resolve_wp_targets(client, params.functions.as_deref())
             .await?;
+
+        // Recipe proofs use WP's batch selection, which generates guards and
+        // applies the native property filter during goal generation.
+        if params.is_recipe() {
+            let rte_guarded = targets.iter()
+                .filter(|info| rte_enabled && info.defined)
+                .map(|info| info.name.clone())
+                .collect();
+            return Ok(WpProofTargets { targets, rte_guarded, decl_markers: None, prop_selection: None });
+        }
 
         let rte_guarded = self.generate_rte_guards(client, &targets).await?;
 
@@ -3251,12 +3470,14 @@ impl FramaCMcpServer {
                     model: params.model,
                     prop: params.prop,
                     smoke: None,
+                    check_memory_model: None,
                     smoke_probe: requested_smoke,
                     cache: None,
                     cancel: None,
                     drain_timeout_seconds: None,
                     retry_unproved: params.retry_unproved,
                     verify_profile: params.verify_profile.clone(),
+                    ..RunWpParams::default()
                 },
                 params.function.as_deref(),
                 params.detail.unwrap_or_default().is_full(),
@@ -3307,8 +3528,9 @@ impl FramaCMcpServer {
             &wp_goals,
             wanted,
         );
+        let audit_lemmas = !super::wpcli::is_isolated_wp_run(&wp);
         let wp_only_table = self
-            .wp_only_assumption_audit(wanted, params.function.as_deref(), &wp_goals, &mut incomplete)
+            .wp_only_assumption_audit(wanted, params.function.as_deref(), &wp_goals, audit_lemmas, &mut incomplete)
             .await?;
 
         let RunEvidenceGates {
@@ -3340,6 +3562,7 @@ impl FramaCMcpServer {
                 mutants: params.mutants == Some(true),
                 function: params.function.as_deref(),
                 wp_config: &wp["effective_wp_config"],
+                audit_allocation: wanted.wp && !check_step_failed(&wp),
             })
             .await;
         incomplete.extend(gaps);
@@ -3348,6 +3571,7 @@ impl FramaCMcpServer {
             backend_diagnosis: &backend_diagnosis,
             anomaly_left_goals_unjudged,
             eva_alarms: &eva_alarms,
+            wp: &wp,
             wp_goals: &wp_goals,
             incomplete: &incomplete,
             wanted,
@@ -3378,9 +3602,16 @@ impl FramaCMcpServer {
         let summarize = !params.detail.unwrap_or_default().is_full();
         let (reported_goals, reported_alarms) = reported_arrays(summarize, wp_goals, eva_alarms);
 
+        // Taken from the run that produced the goals, never from the session's
+        // current load: a null wp (not asked for, or failed) checked nothing.
+        let rte_coverage = wp
+            .get("rte_coverage")
+            .cloned()
+            .unwrap_or_else(|| crate::mcp::server::rte_coverage(false));
         let mut payload = json!({
             "schema": CHECK_SCHEMA,
             "verdict": verdict,
+            "rte_coverage": rte_coverage,
             "incomplete_guidance": incomplete_guidance(&incomplete),
             "incomplete": incomplete,
 
@@ -3450,6 +3681,17 @@ impl FramaCMcpServer {
             stable_scope,
             properties,
         } = inputs;
+        let mut reported = json!({
+            "verdict": payload["verdict"].clone(),
+            "incomplete": incomplete_digest(&payload["incomplete"]),
+            "wp_failure_kind": wp.get("failure_kind").cloned().unwrap_or_else(|| json!(null)),
+        });
+        let goals_status_source = if super::wpcli::is_isolated_wp_run(wp) {
+            reported["wp_attempts"] = wp["wp_attempts"].clone();
+            CHECK_ISOLATED_NO_GOALS
+        } else {
+            "check_wp_goals"
+        };
         self.proof_receipt(None, ProofReceiptRequest {
             tool: "check",
             source_files: receipt_files,
@@ -3470,12 +3712,8 @@ impl FramaCMcpServer {
             }),
             goals,
             stable_scope,
-            goals_status_source: "check_wp_goals",
-            reported: json!({
-                "verdict": payload["verdict"].clone(),
-                "incomplete": incomplete_digest(&payload["incomplete"]),
-                "wp_failure_kind": wp.get("failure_kind").cloned().unwrap_or_else(|| json!(null)),
-            }),
+            goals_status_source,
+            reported,
             properties,
 
             // check never prints the AST itself. It reaches WP through run_wp,
@@ -4231,6 +4469,12 @@ impl FramaCMcpServer {
             return answer;
         }
 
+        // A recipe run owns its whole lock sequence and every setting, so it
+        // leaves before a profile is applied or a lock is taken.
+        if params.run.is_some() {
+            return self.run_recipe(params).await;
+        }
+
         // After the cancel above, for the reason stated there: resolving a
         // profile can fail on a name, and a caller getting out of a run it
         // cannot finish should not be refused over the config of a run it is
@@ -4250,6 +4494,7 @@ impl FramaCMcpServer {
         // Check project lock for main instance WP
         self.refuse_run_wp_while_project_locked().await?;
         let requested_provers = effective_wp_provers(&params)?;
+        refuse_memory_model_check_off_the_isolated_route(&params)?;
 
         // The guard stays here, where a reader of run_wp can see that this is a
         // whole alternative answer rather than a step.
@@ -4290,6 +4535,38 @@ impl FramaCMcpServer {
         // the handler was read before that wait.
         self.refuse_run_wp_while_project_locked().await?;
 
+        self.run_wp_locked(params, requested_provers, profile_applied)
+            .await
+    }
+
+    /// The transaction of a main-instance run_wp, from the entry state to the
+    /// response.
+    ///
+    /// Split from run_wp so a caller that already holds main_wp_lock can run the
+    /// same proof without taking it again: the mutex is not reentrant, and
+    /// run_wp resolves a profile and refuses the project lock before it gets
+    /// here. The caller holds main_wp_lock for the whole call, which is what
+    /// the comment above the lock in run_wp says the transaction needs.
+    pub(super) async fn run_wp_locked(
+        &self,
+        params: RunWpParams,
+        requested_provers: Option<Vec<String>>,
+        profile_applied: Option<AppliedProfile>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_wp_value_locked(params, requested_provers, profile_applied)
+            .await
+            .map(json_result)
+    }
+
+    /// run_wp_locked's answer before it is wrapped for the wire, for a caller
+    /// that adds to it. Wrapping first and parsing back would print the whole
+    /// WP document, read it again and print it a third time to add one key.
+    pub(super) async fn run_wp_value_locked(
+        &self,
+        params: RunWpParams,
+        requested_provers: Option<Vec<String>>,
+        profile_applied: Option<AppliedProfile>,
+    ) -> Result<serde_json::Value, McpError> {
         // Recorded, not enforced. Frama-C aborts on SOME memory model changes
         // within one process and not others: Typed+cast to Typed+nocast is
         // routine and the suite depends on it, while Bytes to Typed+cast comes
@@ -4312,7 +4589,8 @@ impl FramaCMcpServer {
         // reset landing inside that window would pair its settings with an
         // invalidated run. Taken after main_wp_lock, which is the documented
         // order, and released before WP proves anything.
-        {
+        // Recipe proofs already hold the EVA lock and start from a fresh AST.
+        if !params.is_recipe() {
             let _eva_op_guard = self.main_eva_lock.lock().await;
             if !reset_wp_entry_state(&client).await? {
                 self.state.write().await.eva_completed = false;
@@ -4326,7 +4604,7 @@ impl FramaCMcpServer {
             rte_guarded,
             decl_markers,
             prop_selection,
-        } = self.resolve_what_to_prove(&client, &params).await?;
+        } = self.resolve_what_to_prove(&client, &params, rte_enabled).await?;
 
         // Read before scheduling, so a cancel landing any time from here on is
         // visible to the check after the drain.
@@ -4345,7 +4623,15 @@ impl FramaCMcpServer {
         // than the call sequence did. Only said when the model actually changed
         // in this process, so a run that aborted for its own reasons is not
         // handed a wrong explanation.
-        let protocol_diagnostics = start_wp_proofs(&client, decl_markers.as_deref()).await;
+        let mut recipe_cfg_counts = None;
+        let protocol_diagnostics = if params.is_recipe() {
+            self.start_recipe_proofs(&client, &params, rte_enabled).await.map(|(diagnostics, counts)| {
+                recipe_cfg_counts = counts;
+                diagnostics
+            })
+        } else {
+            start_wp_proofs(&client, decl_markers.as_deref()).await
+        };
         let protocol_diagnostics = self
             .record_model_or_explain_abort(
                 &client,
@@ -4355,21 +4641,7 @@ impl FramaCMcpServer {
             )
             .await?;
 
-        // Clamped, because the drain adds this to Instant::now() and a caller
-        // asking for u64::MAX seconds would panic rather than wait a long time.
-        let drain_budget = params
-            .drain_timeout_seconds
-            .map(|seconds| Duration::from_secs(seconds.min(WP_DRAIN_BUDGET.as_secs())))
-            .unwrap_or(WP_DRAIN_BUDGET);
-        let mut tasks = drain_wp_tasks(&client, drain_budget).await?;
-
-        if self
-            .wp_cancel_epoch
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != cancel_epoch
-        {
-            mark_cancelled_mid_run(&mut tasks);
-        }
+        let mut progress = WpProofProgress::drain(&client, &params, protocol_diagnostics, Some(cancel_epoch)).await?;
 
         let function_names = targets
             .iter()
@@ -4390,6 +4662,16 @@ impl FramaCMcpServer {
             .collect::<Vec<_>>();
         let report_function = (function_names.len() == 1).then(|| function_names[0].as_str());
         let wp_goals = fetch_wp_goals(&client).await?;
+        let (prop_selection, wp_goals) = match (params.prop.as_deref(), prop_selection) {
+            (Some(prop), Some(before)) => {
+                let (selection, goals) = self
+                    .settle_prop_selection(&client, &targets, prop, before, wp_goals, &mut progress)
+                    .await?;
+                (Some(selection), goals)
+            }
+            (_, other) => (other, wp_goals),
+        };
+        progress.check_cancelled(self);
 
         // Everything downstream reads the retried goals, so a goal that flipped
         // is valid in the receipt and in the proofread report too, not only in
@@ -4397,13 +4679,21 @@ impl FramaCMcpServer {
         let (wp_goals, timeout_retry) = self
             .retry_timed_out_goals(
                 &client,
-                &params,
-                requested_provers.as_ref(),
-                decl_markers.as_deref(),
-                prop_selection.as_deref(),
+                WpTimeoutRetry {
+                    params: &params,
+                    provers: requested_provers.as_ref(),
+                    markers: prop_selection.as_deref().or(decl_markers.as_deref()),
+                    scope: GoalScope {
+                        functions: (params.functions.is_some() && !params.is_recipe())
+                            .then_some(function_names.as_slice()),
+                        properties: prop_selection.as_deref(),
+                    },
+                },
                 wp_goals,
+                &mut progress,
             )
             .await?;
+        progress.check_cancelled(self);
 
         // The floor on obligations generated, checked here because this is
         // where the count first exists, against the floor captured before the
@@ -4432,7 +4722,7 @@ impl FramaCMcpServer {
         }
 
         let mut response = wp_run_response(crate::mcp::server::WpRunResponse {
-            tasks,
+            tasks: progress.tasks,
             params: &params,
             functions: function_names.clone(),
             scope: "main",
@@ -4452,7 +4742,7 @@ impl FramaCMcpServer {
             // for them, and frama_c_options says which it was.
             unsigned_rte: project_options.unsigned_rte(),
             pointer_rte: project_options.pointer_rte(),
-            frama_c_protocol: protocol_diagnostics,
+            frama_c_protocol: progress.diagnostics,
             proofread_report: Some(proofread_report),
             goals: Some(wp_goals.as_slice()),
             host_load,
@@ -4464,6 +4754,15 @@ impl FramaCMcpServer {
         // being lost the moment the project reloads without `rte=true`.
         response["rte_guarded_in_place"] = json!(rte_guarded);
         response["timeout_retry"] = timeout_retry;
+
+        // Before the receipt is built, which copies it into its reported
+        // section: a recipe run's identity is part of what the hash covers.
+        if let Some(identity) = &params.recipe_identity {
+            response["recipe"] = identity.clone();
+        }
+        if let Some(counts) = recipe_cfg_counts {
+            response["recipe_cfg_counts"] = counts;
+        }
 
         // What WP assumed about the memory model, on the tool that produced the
         // proof rather than only on check. The rte value passed is wider than
@@ -4506,7 +4805,7 @@ impl FramaCMcpServer {
                 object.insert("verify_profile".to_string(), profile.echo);
             }
         }
-        Ok(json_result(response))
+        Ok(response)
     }
 
     /// Prove the goals that timed out a second time, at double the timeout, so
@@ -4541,24 +4840,22 @@ impl FramaCMcpServer {
     async fn retry_timed_out_goals(
         &self,
         client: &FramaCClient,
-        params: &RunWpParams,
-        provers: Option<&Vec<String>>,
-        decl_markers: Option<&[String]>,
-        prop_selection: Option<&[String]>,
+        retry: WpTimeoutRetry<'_>,
         mut goals: Vec<serde_json::Value>,
+        progress: &mut WpProofProgress,
     ) -> Result<(Vec<serde_json::Value>, serde_json::Value), McpError> {
         // Every exit below returns goals this narrowed, including the retried
         // set: prove_and_fetch re-reads the whole goal table rather than the
         // list handed in, so a prop run with retry_unproved reported the goals
         // of the properties prop excluded.
-        let narrow = |goals: &mut Vec<serde_json::Value>| {
-            if let Some(selection) = prop_selection {
-                retain_selected_goals(goals, selection);
-            }
-        };
+        let WpTimeoutRetry { params, provers, markers, scope } = retry;
+        let narrow = |goals: &mut Vec<serde_json::Value>| scope.trim(goals);
         narrow(&mut goals);
         if params.retry_unproved != Some(true) {
             return Ok((goals, serde_json::Value::Null));
+        }
+        if !progress.drained() {
+            return Ok((goals, json!({"attempted": false, "reason": "the proof run did not complete"})));
         }
         let timed_out: BTreeSet<String> = goals
             .iter()
@@ -4599,7 +4896,7 @@ impl FramaCMcpServer {
             ..params.clone()
         };
         let retried = match self.apply_wp_config(client, &retry_params, provers).await {
-            Ok(()) => self.prove_and_fetch(client, decl_markers).await,
+            Ok(()) => progress.prove_and_fetch(client, markers).await,
             Err(error) => Err(error),
         };
 
@@ -4638,7 +4935,7 @@ impl FramaCMcpServer {
     /// A selection that matches nothing is refused with what was available,
     /// because proving nothing and reporting it as the run is the silent
     /// answer this replaces.
-    async fn select_prop_markers(
+    pub(super) async fn select_prop_markers(
         &self,
         client: &FramaCClient,
         targets: &[crate::state::FunctionInfo],
@@ -4683,17 +4980,83 @@ impl FramaCMcpServer {
         Ok(selected)
     }
 
-    /// Schedule proofs and read back what they produced. The tasks are drained
-    /// rather than returned: a retry reports flips, and the task payload
-    /// belongs to the run that first scheduled them.
-    async fn prove_and_fetch(
+    /// The selection again, over the properties that exist once the proofs ran,
+    /// and the proofs of the ones that gained no goal.
+    ///
+    /// Call-site preconditions and exit conditions are registered by Frama-C
+    /// while WP generates their goals, so the selection read before scheduling
+    /// cannot name them. Two things followed. A goal WP generated anyway was
+    /// trimmed out of a fresh session's result, because its property was not in
+    /// the selection. And a property that nothing generated a goal for was never
+    /// scheduled, because only the selected markers are handed to startProofs;
+    /// a session that had already run unfiltered found both registered and
+    /// reported both. So the selection is read again, a marker that has no goal
+    /// yet is scheduled, and that repeats while new properties keep appearing,
+    /// to a small bound. The earlier selection stays in the answer: widening
+    /// must not lose a property that was selected.
+    pub(super) async fn settle_prop_selection(
         &self,
         client: &FramaCClient,
-        decl_markers: Option<&[String]>,
-    ) -> Result<Vec<serde_json::Value>, McpError> {
-        start_wp_proofs(client, decl_markers).await?;
-        drain_wp_tasks(client, WP_DRAIN_BUDGET).await?;
-        fetch_wp_goals(client).await
+        targets: &[crate::state::FunctionInfo],
+        prop: &str,
+        before: Vec<String>,
+        mut goals: Vec<serde_json::Value>,
+        progress: &mut WpProofProgress,
+    ) -> Result<(Vec<String>, Vec<serde_json::Value>), McpError> {
+        const ROUNDS: usize = 3;
+        let scopes: BTreeSet<&str> = targets.iter().map(|info| info.declaration.as_str()).collect();
+        let mut selection = before;
+        let mut selected_instances = BTreeSet::new();
+        for round in 0..=ROUNDS {
+            progress.check_cancelled(self);
+            if !progress.drained() {
+                break;
+            }
+            let properties = fetch_properties(client).await?;
+            let in_scope: Vec<&serde_json::Value> = properties
+                .iter()
+                .filter(|row| row["scope"].as_str().is_none_or(|scope| scopes.contains(scope)))
+                .collect();
+            let mut pending = Vec::new();
+            let selected = select_prop_rows(&in_scope, prop);
+            selected_instances.extend(in_scope.iter().filter_map(|row| {
+                let key = row["key"].as_str()?;
+                (row["kind"] == "instance" && selected.iter().any(|p| p == key)).then(|| key.to_string())
+            }));
+            for key in selected {
+                if selection.contains(&key) {
+                    continue;
+                }
+                let has_goal = goals.iter().any(|goal| goal["property"].as_str() == Some(key.as_str()));
+                selection.push(key.clone());
+                if !has_goal {
+                    pending.push(key);
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            progress.check_cancelled(self);
+            if !progress.drained() {
+                break;
+            }
+            if round == ROUNDS {
+                progress.tasks["drained"] = json!(false);
+                progress.tasks["property_selection_incomplete"] = json!(true);
+                break;
+            }
+            goals = progress.prove_and_fetch(client, Some(&pending)).await?;
+        }
+        // WP may accept a call-instance marker and emit no VC. Keep the
+        // scheduler status separate from whether those properties were tried.
+        let unresolved: Vec<_> = selected_instances.into_iter()
+            .filter(|key| !goals.iter().any(|goal| goal["property"].as_str() == Some(key.as_str())))
+            .collect();
+        if !unresolved.is_empty() && progress.drained() {
+            progress.tasks["property_selection_incomplete"] = json!(true);
+            progress.tasks["unresolved_properties"] = json!(unresolved);
+        }
+        Ok((selection, goals))
     }
 
     async fn verification_counts_payload(&self) -> Result<serde_json::Value, McpError> {
@@ -5130,6 +5493,12 @@ impl FramaCMcpServer {
         let Some(receipt) = state.receipt_body(since) else {
             return Err(unknown_since_error(since));
         };
+        if receipt["goals_status_source"].as_str().is_some_and(isolated_receipt_has_no_goals) {
+            return Err(McpError::invalid_params(
+                "since receipt came from isolated WP and has no per-goal results",
+                None,
+            ));
+        }
         let functions = receipt
             .pointer("/wp/functions")
             .and_then(|value| value.as_array());

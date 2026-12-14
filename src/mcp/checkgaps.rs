@@ -35,6 +35,7 @@ pub struct NextCallInputs<'a> {
     pub backend_diagnosis: &'a serde_json::Value,
     pub anomaly_left_goals_unjudged: bool,
     pub eva_alarms: &'a serde_json::Value,
+    pub wp: &'a serde_json::Value,
     pub wp_goals: &'a serde_json::Value,
     pub incomplete: &'a [serde_json::Value],
     pub wanted: WantedAnalyses,
@@ -58,19 +59,27 @@ pub fn check_next_call(inputs: NextCallInputs<'_>) -> serde_json::Value {
         backend_diagnosis,
         anomaly_left_goals_unjudged,
         eva_alarms,
+        wp,
         wp_goals,
         incomplete,
         wanted,
         function,
     } = inputs;
+    let isolated = super::wpcli::is_isolated_wp_run(wp);
 
     backend_diagnosis
         .get("next_action")
         .filter(|value| anomaly_left_goals_unjudged && value.is_object())
         .cloned()
-        .or_else(|| first_unproved_lemma_next_call(eva_alarms, wp_goals))
+        .or_else(|| {
+            if isolated {
+                return None;
+            }
+            first_unproved_lemma_next_call(eva_alarms, wp_goals)
+        })
         .or_else(|| first_alarm_next_call(eva_alarms))
         .or_else(|| first_wp_goal_next_call(wp_goals, function))
+        .or_else(|| isolated.then(|| isolated_wp_next_call(wp)))
 
         // Only once both sequential analyses ran: with one left out, asking for
         // it is the next call, and the fallback below says so.
@@ -114,6 +123,31 @@ pub fn check_next_call(inputs: NextCallInputs<'_>) -> serde_json::Value {
                 "reason": reason,
             })
         })
+}
+
+fn isolated_wp_next_call(wp: &serde_json::Value) -> serde_json::Value {
+    let config = &wp["effective_wp_config"];
+    let functions = config.get("functions")
+        .filter(|value| value.as_array().is_some_and(|functions| !functions.is_empty()));
+    let mut args = serde_json::Map::new();
+    for (name, value) in [
+        ("functions", functions),
+        ("model", config.get("model")),
+        ("prop", config.pointer("/prop/requested")),
+        ("timeout", config.pointer("/timeout_seconds/effective")),
+        ("par", config.pointer("/parallel/effective")),
+        ("steps", config.get("steps")),
+        ("smoke", config.pointer("/smoke/effective").filter(|value| value.as_bool() == Some(true))),
+    ] {
+        if let Some(value) = value.filter(|v| !v.is_null()) {
+            args.insert(name.to_string(), value.clone());
+        }
+    }
+    json!({
+        "tool": "run_wp",
+        "args": args,
+        "reason": "Use the socket-backed WP route to diagnose individual goals. Its prover configuration can differ from the isolated attempts.",
+    })
 }
 
 /// After every open alarm and goal: a concurrent program whose sequential
@@ -181,9 +215,12 @@ pub fn check_blocked_reason(incomplete: &[serde_json::Value]) -> String {
 /// whole crate.
 pub mod incomplete_code {
     pub const RTE_DISABLED: &str = "RTE_DISABLED";
+    pub const RTE_GUARANTEED: &str = "RTE_GUARANTEED";
+    pub const RTE_DIAGNOSTICS_UNAVAILABLE: &str = "RTE_DIAGNOSTICS_UNAVAILABLE";
     pub const EVA_NOT_RUN: &str = "EVA_NOT_RUN";
     pub const WP_NOT_RUN: &str = "WP_NOT_RUN";
     pub const WP_STILL_RUNNING: &str = "WP_STILL_RUNNING";
+    pub const WP_ISOLATED_GOALS_UNAVAILABLE: &str = "WP_ISOLATED_GOALS_UNAVAILABLE";
     pub const ALARM_NOT_VALID: &str = "ALARM_NOT_VALID";
     pub const GOAL_NOT_VALID: &str = "GOAL_NOT_VALID";
     pub const PROVER_TIMEOUT: &str = "PROVER_TIMEOUT";
@@ -211,6 +248,8 @@ pub mod incomplete_code {
     pub const WP_VERIFICATION_SKIPPED: &str = "WP_VERIFICATION_SKIPPED";
     pub const WP_ANNOTATION_SKIPPED: &str = "WP_ANNOTATION_SKIPPED";
     pub const WP_UNSOUND_ENCODING: &str = "WP_UNSOUND_ENCODING";
+    pub const WP_ALLOCATION_UNMODELED: &str = "WP_ALLOCATION_UNMODELED";
+    pub const WP_ALLOCATION_EVIDENCE_UNAVAILABLE: &str = "WP_ALLOCATION_EVIDENCE_UNAVAILABLE";
     pub const GENERATED_CALLEE_SPEC: &str = "GENERATED_CALLEE_SPEC";
     pub const WP_WEAKENED_MODEL: &str = "WP_WEAKENED_MODEL";
     pub const SMOKE_TEST_FAILED: &str = "SMOKE_TEST_FAILED";
@@ -233,9 +272,12 @@ pub mod incomplete_code {
     // links the library built without that cfg.
     pub const ALL: &[&str] = &[
         RTE_DISABLED,
+        RTE_GUARANTEED,
+        RTE_DIAGNOSTICS_UNAVAILABLE,
         EVA_NOT_RUN,
         WP_NOT_RUN,
         WP_STILL_RUNNING,
+        WP_ISOLATED_GOALS_UNAVAILABLE,
         ALARM_NOT_VALID,
         GOAL_NOT_VALID,
         PROVER_TIMEOUT,
@@ -263,6 +305,8 @@ pub mod incomplete_code {
         WP_VERIFICATION_SKIPPED,
         WP_ANNOTATION_SKIPPED,
         WP_UNSOUND_ENCODING,
+        WP_ALLOCATION_UNMODELED,
+        WP_ALLOCATION_EVIDENCE_UNAVAILABLE,
         GENERATED_CALLEE_SPEC,
         WP_WEAKENED_MODEL,
         SMOKE_TEST_FAILED,
@@ -811,7 +855,9 @@ fn step_failure_gaps(
         }));
     }
     if wanted.wp {
-        if check_step_failed(reload) || check_step_failed(wp) || check_step_failed(wp_goals) {
+        if super::wpcli::is_isolated_wp_run(wp) {
+            incomplete.push(isolated_wp_gap(wp));
+        } else if check_step_failed(reload) || check_step_failed(wp) || check_step_failed(wp_goals) {
             incomplete.push(json!({
                 "code": incomplete_code::WP_NOT_RUN,
                 "reason": "WP did not complete, so wp_goals is not proof of no goals.",
@@ -828,6 +874,36 @@ fn step_failure_gaps(
             }));
         }
     }
+}
+
+fn isolated_wp_gap(wp: &serde_json::Value) -> serde_json::Value {
+    let attempts = wp["wp_attempts"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut attempt_counts = Vec::new();
+    for attempt in attempts.iter().filter(|attempt| attempt["success"] == true) {
+        let counts = attempt["proved_goals"].as_u64().zip(attempt["total_goals"].as_u64());
+        let open = counts.and_then(|(proved, total)| total.checked_sub(proved));
+        attempt_counts.push(json!({
+            "prover": attempt["prover"],
+            "proved_goals": attempt["proved_goals"],
+            "total_goals": attempt["total_goals"],
+            "open_goals": open,
+        }));
+    }
+    let completed = attempt_counts.len();
+    if completed == 0 {
+        return json!({
+            "code": incomplete_code::WP_NOT_RUN,
+            "error": "No isolated WP attempt exited successfully. See wp.wp_attempts for the exit statuses.",
+            "reason": "WP did not complete in any isolated attempt."
+        });
+    }
+    json!({
+        "code": incomplete_code::WP_ISOLATED_GOALS_UNAVAILABLE,
+        "reason": "Isolated WP completed. Each attempt supplies aggregate counts when available. Per-goal results and dependencies are unavailable.",
+        "completed_attempts": completed,
+        "failed_attempts": attempts.len() - completed,
+        "attempt_counts": attempt_counts,
+    })
 }
 
 /// The edit that closes a gap, for the codes where the shape is known.
@@ -910,6 +986,15 @@ pub fn gap_guidance(code: &str) -> serde_json::Value {
              entry point is real recursion reached from the entry function, which needs a \
              non-recursive wrapper."
         }
+        incomplete_code::RTE_GUARANTEED => {
+            "Inspect reachability at each reported location. Fix reachable operations or remove \
+             dead branches where possible. Frama-C settled these assertions before WP scheduled \
+             its goals, so even a complete WP goal count cannot settle reachability."
+        }
+        incomplete_code::RTE_DIAGNOSTICS_UNAVAILABLE => {
+            "The proof run could not read the RTE evidence for its selected scope. Check the \
+             Frama-C attempt results or use self_check to check the ast-utils installation."
+        }
         incomplete_code::WP_ANNOTATION_SKIPPED => {
             "WP discarded this annotation without proving or using it, and the goals around it \
              still report valid. A statement contract has to become a function with its own \
@@ -918,11 +1003,26 @@ pub fn gap_guidance(code: &str) -> serde_json::Value {
         }
         incomplete_code::WP_UNSOUND_ENCODING => {
             "WP warned that its encoding of this construct can prove things that are false, and a \
-             goal reported valid under it is not evidence. For union access, do not state \
+             goal reported valid under it is not evidence. For bit-fields, use a full-width field with explicit range checks. For union access, do not state \
              properties across members: use a tagged struct, or keep the union in unverified \
              code. For a logic function declared without a definition, give it a body or an \
              explicit reads clause, because reads nothing makes every frame property about it \
              hold vacuously."
+        }
+        incomplete_code::WP_ALLOCATION_EVIDENCE_UNAVAILABLE => {
+            "The proof could not audit all allocation clauses in scope. Check the property table \
+             and the selected function's callees, including unresolved indirect calls."
+        }
+        incomplete_code::WP_ALLOCATION_UNMODELED => {
+            "WP does not model allocation here: it either printed that allocation, \
+             initialization and danglingness are not implemented (\\fresh, \\freeable, \
+             \\allocable), or that an allocates/frees clause is unsupported, or the property \
+             table holds an allocates/frees clause WP generated no goal for. A goal reported \
+             valid or an assumption derived from such a predicate or clause is not evidence \
+             about the allocator. Take a caller-supplied buffer in the verified code and keep \
+             allocation in the shell, or validate the allocator separately. Absence of this \
+             code on a Frama-C that prints nothing is not evidence of support: 33.0 drops an \
+             explicit allocates or frees clause silently."
         }
         incomplete_code::GENERATED_CALLEE_SPEC => {
             "This callee has neither code nor a specification, so the kernel invented one: it \
@@ -1186,6 +1286,8 @@ pub fn wp_message_gaps(
             && (text.contains("might be unsound") || text.contains("interpreted as reads nothing"))
         {
             incomplete_code::WP_UNSOUND_ENCODING
+        } else if plugin == "wp" && is_allocation_unmodeled_text(text) {
+            incomplete_code::WP_ALLOCATION_UNMODELED
         } else if plugin == "kernel"
             && field("category") == "annot:missing-spec"
             && text.contains("Neither code nor specification for function")
@@ -1233,6 +1335,103 @@ pub fn wp_message_gaps(
         }));
     }
     gaps
+}
+
+/// A guaranteed alarm can be absent from WP's goal table. Keep the finding
+/// even if the attempt that printed it later failed.
+pub(crate) fn rte_diagnostic_gap(
+    mut findings: Vec<serde_json::Value>,
+    unavailable: Option<String>,
+) -> Option<serde_json::Value> {
+    if findings.is_empty() {
+        return unavailable.map(|reason| json!({
+            "code": incomplete_code::RTE_DIAGNOSTICS_UNAVAILABLE,
+            "reason": reason,
+        }));
+    }
+    findings.sort_by_cached_key(serde_json::Value::to_string);
+    findings.dedup();
+    let finding_count = findings.len();
+    Some(json!({
+        "code": incomplete_code::RTE_GUARANTEED,
+        "reason": "Frama-C settled an RTE assertion as false if reached before WP scheduled its goals.",
+        "finding_count": finding_count,
+        "findings": findings.into_iter().take(20).collect::<Vec<_>>(),
+        "unavailable_reason": unavailable,
+    }))
+}
+
+pub(crate) fn allocation_evidence_unavailable(reason: impl Into<String>) -> serde_json::Value {
+    json!({
+        "code": incomplete_code::WP_ALLOCATION_EVIDENCE_UNAVAILABLE,
+        "reason": reason.into(),
+    })
+}
+
+/// WP's own wording for an allocation feature it does not model.
+///
+/// Measured: 32.1 and 33.0 print the first for \fresh, \freeable and
+/// \allocable; 34.0 beta prints it too and adds the two clause texts. The
+/// clause wordings differ in order and one carries "(skipped)", so both are
+/// listed rather than matched loosely. "\aligned not yet implemented" is a
+/// different feature and is deliberately not taken here.
+fn is_allocation_unmodeled_text(text: &str) -> bool {
+    [
+        "Allocation, initialization and danglingness not yet implemented",
+        "Unsupported allocates/frees clause",
+        "Unsupported frees/allocates clause",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+/// Structural evidence for allocates/frees clauses WP dropped without a word.
+///
+/// Measured on Frama-C 33.0: an explicit allocates or frees clause on a
+/// function produced no warning and no goal, and the property table held it as
+/// kind "allocates" (frees clauses share the kind), so a run proved 6 of 6
+/// around it. Only the table shows it, which is what this reads. Fires on rows
+/// outside the libc, which carries such clauses on malloc and free in every
+/// program. A scoped check supplies the target and its direct callees.
+///
+/// A row establishes that the program declares a clause. The measured WP
+/// versions do not create a goal for these clauses.
+pub fn allocation_clause_gaps(
+    properties: &[serde_json::Value],
+    scope_markers: Option<&[&str]>,
+) -> Vec<serde_json::Value> {
+    const SAMPLE: usize = 20;
+    let rows: Vec<&serde_json::Value> = properties
+        .iter()
+        .filter(|row| row["kind"] == "allocates")
+        .filter(|row| row["from_libc"].as_bool() != Some(true))
+        .filter(|row| scope_markers.is_none_or(|markers| {
+            row["scope"].as_str().is_some_and(|scope| markers.contains(&scope))
+        }))
+        .collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let clauses: Vec<serde_json::Value> = rows
+        .iter()
+        .take(SAMPLE)
+        .map(|row| {
+            json!({
+                "clause": row["descr"],
+                "status": row["status"],
+                "source": row["source"],
+            })
+        })
+        .collect();
+    vec![json!({
+        "code": incomplete_code::WP_ALLOCATION_UNMODELED,
+        "reason": "The program states allocates/frees clauses, and WP generates no obligation \
+                   for them: this Frama-C may drop an allocates or frees clause without any \
+                   warning, so nothing here checks them.",
+        "evidence": "property_table",
+        "clause_count": rows.len(),
+        "clauses": clauses,
+    })]
 }
 
 /// The probe entries that name a function and the separations WP assumed for
@@ -1462,6 +1661,7 @@ fn property_row_gaps<'a>(
     incomplete: &mut Vec<serde_json::Value>,
     rows: impl IntoIterator<Item = &'a serde_json::Value>,
     wp_goals: &serde_json::Value,
+    audit_lemmas: bool,
 ) {
     // An undischarged runtime-error alarm is as much of a gap as a non-valid WP
     // goal, and `check` used to report "proved" over one.
@@ -1494,7 +1694,7 @@ fn property_row_gaps<'a>(
                 incomplete_code::PROPERTY_DEAD,
                 "EVA proved this code unreachable, so nothing proved about it constrains a run.",
             )
-        } else if property_is_unproved_lemma(alarm, wp_goals) {
+        } else if audit_lemmas && property_is_unproved_lemma(alarm, wp_goals) {
             (
                 incomplete_code::LEMMA_NOT_PROVED,
                 "WP assumes every lemma while discharging other goals, so an undischarged one makes the proofs around it worthless.",
@@ -1538,6 +1738,7 @@ fn property_row_gaps<'a>(
 pub fn unreviewed_assumption_gaps(
     table: &serde_json::Value,
     wp_goals: &serde_json::Value,
+    audit_lemmas: bool,
 ) -> Vec<serde_json::Value> {
     let rows = table
         .as_array()
@@ -1545,7 +1746,7 @@ pub fn unreviewed_assumption_gaps(
         .flatten()
         .filter(|row| property_is_inconsistent(row) || !alarm_is_undischarged(row));
     let mut gaps = Vec::new();
-    property_row_gaps(&mut gaps, rows, wp_goals);
+    property_row_gaps(&mut gaps, rows, wp_goals, audit_lemmas);
     gaps
 }
 
@@ -2053,7 +2254,12 @@ pub fn check_incomplete_items(
         wp_goals,
         wanted,
     );
-    property_row_gaps(&mut incomplete, eva_alarms.as_array().into_iter().flatten(), wp_goals);
+    property_row_gaps(
+        &mut incomplete,
+        eva_alarms.as_array().into_iter().flatten(),
+        wp_goals,
+        !super::wpcli::is_isolated_wp_run(wp),
+    );
     let judged_goals = wp_goal_gaps(&mut incomplete, eva_alarms, wp_goals);
     proofread_finding_gaps(&mut incomplete, wp, &judged_goals);
     incomplete

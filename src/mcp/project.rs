@@ -389,13 +389,16 @@ impl FramaCMcpServer {
         let registering = params
             .verify_profiles
             .as_ref()
-            .map(crate::state::parse_verification_profiles)
+            .map(crate::state::parse_profile_registry)
             .transpose()
             .map_err(|e| McpError::invalid_params(e, None))?;
         let profile = {
             let mut state = self.state.write().await;
             if let Some(parsed) = registering {
-                state.verification_profiles = parsed;
+                // Both maps replaced together: a registry is one document, so
+                // a name dropped from it must not survive in the other map.
+                state.verification_profiles = parsed.legacy;
+                state.recipe_profiles = parsed.recipe;
                 state.verification_profiles_source = params.verify_profiles_source.clone();
             }
             match &params.verify_profile {
@@ -404,7 +407,7 @@ impl FramaCMcpServer {
                         .verification_profiles
                         .get(name)
                         .cloned()
-                        .ok_or_else(|| unknown_verify_profile(name, &state.verification_profiles))?,
+                        .ok_or_else(|| unknown_verify_profile(name, &state))?,
                 ),
                 None => None,
             }
@@ -495,6 +498,10 @@ impl FramaCMcpServer {
                 .or_else(|| profile.and_then(|profile| profile.builtin_models))
                 == Some(true))
             .then(crate::mcp::server::builtin_models_digest),
+
+            // Never a caller setting: only a recipe run names functions to
+            // inline, and it sets the list on the options it builds.
+            inline_calls: Vec::new(),
         };
         validate_project_options(&options)?;
         Ok((requested_files, options))
@@ -601,7 +608,6 @@ impl FramaCMcpServer {
 
         let (requested_files, project_options) =
             Self::requested_load(&mut params, profile.as_ref())?;
-        let rte = project_options.rte;
 
         // Serialized with run_wp on the main instance: the steps below read the
         // live instance (marker snapshot) and ensure_main_spawned can respawn
@@ -626,6 +632,26 @@ impl FramaCMcpServer {
             ));
         }
 
+        self.load_project_locked(requested_files, project_options, params.detail, profile_used)
+            .await
+    }
+
+    /// The load itself, from the marker snapshot to the response.
+    ///
+    /// Split from reload_project so a caller that already holds main_wp_lock
+    /// and then main_eva_lock can load without taking either again: both are
+    /// plain mutexes, and the tool method takes them in that order before it
+    /// gets here. The caller owns the locks, the project-lock check made under
+    /// them, and the profile resolution; everything below acts on the live
+    /// instance and assumes nothing else is.
+    pub(super) async fn load_project_locked(
+        &self,
+        requested_files: Option<Vec<String>>,
+        project_options: ProjectLoadOptions,
+        detail: Option<Detail>,
+        profile_used: Option<serde_json::Value>,
+    ) -> Result<CallToolResult, McpError> {
+        let rte = project_options.rte;
         let previous_markers = {
             let client = self.client.lock().await.clone();
             match client {
@@ -743,7 +769,7 @@ impl FramaCMcpServer {
         // and the same ones on the next run of the same reload.
         //
         // The sample size depends on detail; see stale_marker_sample_size.
-        let stale_marker_sample = stale_marker_sample_size(params.detail);
+        let stale_marker_sample = stale_marker_sample_size(detail);
         let stale_marker_values = stale_markers
             .values()
             .take(stale_marker_sample)
@@ -760,7 +786,7 @@ impl FramaCMcpServer {
         // Summarised unless asked otherwise: see the note on
         // ReloadProjectParams::detail. The shape stays an array of objects
         // carrying "name", which is what callers and tests index by.
-        let detail = params.detail.unwrap_or_default();
+        let detail = detail.unwrap_or_default();
         let entries = if detail.is_full() {
             entries
         } else {
@@ -819,11 +845,18 @@ impl FramaCMcpServer {
         }
         {
             let state = self.state.read().await;
-            if !state.verification_profiles.is_empty() {
+            if !state.verification_profiles.is_empty() || !state.recipe_profiles.is_empty() {
                 result["verify_profiles_registered"] = json!({
                     "names": state.verification_profiles.keys().collect::<Vec<_>>(),
                     "source": state.verification_profiles_source,
                 });
+
+                // Only when there are some, so a registry without recipes
+                // reports exactly what it did.
+                if !state.recipe_profiles.is_empty() {
+                    result["verify_profiles_registered"]["recipe_names"] =
+                        json!(state.recipe_profiles.keys().collect::<Vec<_>>());
+                }
             }
         }
         Ok(json_result(result))
@@ -1129,16 +1162,22 @@ impl FramaCMcpServer {
             })
     }
 
+    /// Declarations as the kernel's declAttributes table reports them: decl,
+    /// kind, self, name, label and source per row.
+    ///
+    /// kernel.ast.getDeclarations is registered by neither 33.0 nor
+    /// 34.0~beta, so the table's reload and fetch pair is the request that
+    /// answers on both. Markers are passed through as the server wrote them,
+    /// including the "code:" prefix 34.0~beta adds.
     async fn list_declarations_payload(&self) -> Result<serde_json::Value, McpError> {
-        (self.require_client().await?)
-            .get("kernel.ast.getDeclarations", json!(null))
-            .await
-            .map_err(|_| {
-                McpError::internal_error(
-                    "kernel.ast.getDeclarations not available in this Frama-C version",
-                    None,
-                )
-            })
+        let client = self.require_client().await?;
+        let entries = reload_fetch(
+            &client,
+            "kernel.ast.reloadDeclAttributes",
+            "kernel.ast.fetchDeclAttributes",
+        )
+        .await?;
+        Ok(serde_json::Value::Array(entries))
     }
 
     #[tool(
@@ -1176,6 +1215,7 @@ impl FramaCMcpServer {
             unsigned_rte_skipped: false,
             pointer_rte_requested: false,
             builtin_models: None,
+            inline_calls: Vec::new(),
         };
         validate_project_options(&options)?;
         let args = project_cli_args(&options);
@@ -1813,8 +1853,22 @@ pub fn validate_project_options(options: &ProjectLoadOptions) -> Result<(), McpE
         unsigned_rte_skipped: _,
         pointer_rte_requested: _,
         builtin_models: _,
+        inline_calls,
     } = options;
 
+    // Function names that become one comma-joined argument, so a comma or a
+    // leading dash would change what the argument means.
+    if inline_calls.iter().any(|name| {
+        name.is_empty()
+            || name.starts_with(|c: char| c.is_ascii_digit())
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }) {
+        return Err(McpError::invalid_params(
+            "inline_calls entries must be C function names of [A-Za-z0-9_] \
+             not starting with a digit",
+            None,
+        ));
+    }
     validate_cpp_entries(
         include_paths,
         "include_paths entries must be non-empty directories of [A-Za-z0-9_./+-] \

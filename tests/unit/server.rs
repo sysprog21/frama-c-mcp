@@ -230,7 +230,7 @@ async fn self_check_shape_with_missing_frama_c() {
     let ast_requests = payload["ast_utils_registered_requests"]
         .as_array()
         .expect("ast-utils registered requests");
-    assert_eq!(ast_requests.len(), 31);
+    assert_eq!(ast_requests.len(), 33);
     assert!(ast_requests.iter().any(|r| r["request"] == "plugins.ast-utils.dumpProject"));
     assert!(ast_requests
         .iter()
@@ -239,6 +239,9 @@ async fn self_check_shape_with_missing_frama_c() {
     assert!(ast_requests
         .iter()
         .any(|r| r["request"] == "plugins.ast-utils.getRteObligations"));
+    assert!(ast_requests
+        .iter()
+        .any(|r| r["request"] == "plugins.ast-utils.getGuaranteedRte"));
     assert!(ast_requests
         .iter()
         .any(|r| r["request"] == "plugins.ast-utils.execInsertGhostGlobal"));
@@ -367,7 +370,7 @@ async fn self_check_capabilities_shape_with_missing_frama_c() {
         .is_some_and(|warning| warning.contains("executed paths")
             && warning.contains("assigns clauses")));
     // Also pinned in test-process-lifecycle.rs; see the note there.
-    assert_eq!(payload["ast_utils"]["registered_request_count"], 31);
+    assert_eq!(payload["ast_utils"]["registered_request_count"], 33);
     assert!(payload["ast_utils"]["registered_requests"]
         .as_array()
         .expect("ast-utils requests")
@@ -407,6 +410,16 @@ async fn self_check_live_reports_frama_c_when_available() {
             assert_eq!(payload["ast_utils"]["status"], "loaded");
             assert!(requests.iter().any(|r| r["status"] == "present"));
             assert!(requests.iter().all(|r| r["status"] != "not_probed"));
+            if matches!(payload["frama_c"]["major"].as_u64(), Some(33 | 34)) {
+                let partition = requests.iter()
+                    .find(|row| row["request"] == "kernel.parameters.getEvaPartitionHistory")
+                    .expect("Eva partition readback is a required operation");
+                assert_eq!(partition["status"], "present", "{partition:?}");
+                if payload["frama_c"]["major"] == 34 {
+                    assert_eq!(partition["via"], "kernel.parameters.getEvaPartitionPath");
+                }
+                assert!(!requests.iter().any(|row| row["request"] == "kernel.parameters.getEvaPartitionPath"));
+            }
         }
         Some("error") => {
             match payload["ast_utils"]["status"].as_str() {
@@ -681,6 +694,29 @@ fn classify_rte_pointer() {
     let g = json!({"name": "mem_access of *p"});
     let (kind, _) = classify_wp_goal(&g);
     assert_eq!(kind, "rte_pointer");
+}
+
+#[test]
+fn classify_pointer_value_goals_as_rte_pointer() {
+    // The names -warn-invalid-pointer produces on Frama-C 33, in both spellings.
+    for name in ["typed_f_assert_rte_pointer_value", "Assertion 'rte,pointer_value'"] {
+        let (kind, _) = classify_wp_goal(&json!({"name": name}));
+        assert_eq!(kind, "rte_pointer", "{name}");
+    }
+    let split = json!({"wpo": "typed_f_assert_rte_pointer_value_2_part1"});
+    assert_eq!(classify_wp_goal(&split).0, "rte_pointer");
+    let assertion = json!({
+        "name": "Assertion 'rte_pointer_value'",
+        "wpo": "typed_f_assert_rte_pointer_value",
+    });
+    assert_eq!(classify_wp_goal(&assertion).0, "user_assert");
+    for name in ["pointer_value", "assert_rte_pointer_value"] {
+        let goal = json!({
+            "name": format!("Post-condition '{name}'"),
+            "wpo": format!("typed_f_ensures_{name}"),
+        });
+        assert_eq!(classify_wp_goal(&goal).0, "spec", "{goal}");
+    }
 }
 
 #[test]

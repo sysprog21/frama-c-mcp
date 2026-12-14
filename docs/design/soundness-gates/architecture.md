@@ -123,7 +123,14 @@ Postconditions (Ensures):
     contains "not yet supported (skipped)" (statement contracts, generalized
     invariants).
   - WP_UNSOUND_ENCODING for each message with plugin "wp" whose text contains
-    "might be unsound" or "interpreted as reads nothing".
+    "might be unsound" or "interpreted as reads nothing". The bit-field
+    warning "Accessing bitfields with Typed model might be unsound." is taken
+    by the same match, with no code of its own.
+  - WP_ALLOCATION_UNMODELED for each message with plugin "wp" whose text
+    contains "Allocation, initialization and danglingness not yet
+    implemented", "Unsupported allocates/frees clause" or "Unsupported
+    frees/allocates clause". "\aligned not yet implemented" is a different
+    feature and is not taken.
   - GENERATED_CALLEE_SPEC for each message with plugin "kernel", category
     "annot:missing-spec", whose text contains "Neither code nor specification
     for function". This one is a kernel message, not a WP message: the
@@ -138,9 +145,39 @@ Postconditions (Ensures):
 Side effects: none.
 ```
 
-The strings are matched as WP 33.0 prints them, quoted in section 1. A
-future WP that rewords one would stop matching and fail open; the fixture
-tests in section 5 are what notice.
+The strings are matched as WP 33.0 prints them, quoted in section 1, plus the
+bit-field and allocates/frees texts below. A future WP that rewords one would
+stop matching and fail open; the fixture tests in section 5 are what notice.
+
+#### Per-version behaviour of the bit-field and allocation diagnostics
+
+Measured with `frama-c -wp -wp-model Typed`, no `-wp-rte`. Recorded logs for
+all three versions are in `tests/fixtures/wp-diagnostics/`.
+
+| Fixture | 32.1 (measured) | 33.0 (measured) | 34.0 beta (measured) |
+|---|---|---|---|
+| `wp-bitfield.c`, signed `int:3` assigned 0..7 | 4/4, no warning | 4/4, no warning | 4/4, `[wp:unsupported:bitfield]` "might be unsound" at each access |
+| `wp-alloc-model.c`, `\fresh`, `\freeable`, `\allocable` | "Allocation, initialization and danglingness not yet implemented" | same, and not all goals proved | same, plus "Unsupported allocates/frees clause" and "Unsupported frees/allocates clause (skipped)" |
+| `wp-alloc-custom.c`, explicit `allocates`/`frees` | no allocation warning, 6/6 proved | no warning, 6/6 proved: the clauses are dropped silently | "Unsupported allocates/frees clause" |
+| `wp-clean-control.c` | clean | clean | clean |
+
+Two consequences. The bit-field gate cannot fire on 32.1 or 33.0, so its
+absence there is no evidence that the access is modelled soundly: those
+versions print nothing either way. And an explicit allocates/frees clause is
+silent on 33.0, so message matching is blind to it; `allocation_clause_gaps`
+reads the property table instead, where such a clause is a row of kind
+`allocates` (a `frees` clause shares the kind), and reports it as
+`WP_ALLOCATION_UNMODELED` with `evidence: "property_table"`. That entry says a
+clause exists and WP made no obligation for it, not what WP did with it. It
+skips libc rows, which carry such clauses on `malloc` and `free` in every
+program. A scoped `check` reads the contract of the selected function and
+the contracts of its directly resolved callees. An unreadable table or
+unresolved call targets when allocation clauses are present yields
+`WP_ALLOCATION_EVIDENCE_UNAVAILABLE`. The diagnostic stream and
+property table supply separate evidence. The server
+route could not be exercised on 34.0 beta: WP there fails with "expected an AST.Decl
+marker like #F26, got "code:#F22"" even on the clean control, so the 34.0 beta
+rows come from the recorded CLI logs through the message classifier.
 
 ### 3.2 Unsigned RTE checks
 
@@ -298,6 +335,33 @@ absence read as a clean result.
   `smoke_test_gaps` reads one field either way, and `effective_wp_config.smoke`
   reports what actually ran. Measured on `smoke-vacuous.c`: `SMOKE_TEST_FAILED`
   naming the doomed goal, where the same call reported nothing before.
+- **Isolated WP attempts supply aggregate evidence to `check`.** The batch
+  processes exit before the response and report proved and total counts per
+  attempt when available. Their results never populate the socket goal table.
+  A successful attempt leaves `wp_goals` null and records
+  `WP_ISOLATED_GOALS_UNAVAILABLE`, with the counts identified as aggregate
+  evidence. `check` stays incomplete because goal identities, per-goal status
+  and assumptions cannot be audited from those counts. Counts from separate
+  attempts cannot be added. The live property table can still identify axioms
+  and report Eva findings. The receipt carries the batch attempt summaries
+  and omits goal rows, so it never attaches live property statuses to batch
+  goals. Lemma proof status needs individual batch goals or a socket proof.
+  If every attempt fails, `check` reports
+  `WP_NOT_RUN` and keeps the attempted exit statuses in `wp.wp_attempts`.
+
+#### Guaranteed runtime errors
+
+Frama-C can classify an RTE assertion as false before WP schedules any
+goals. Socket proofs read the RTE emitter's status for generated assertions in
+the selected functions. The warning log is consumed on read and the generator
+does not repeat the warning when its assertions already exist. Isolated proofs
+read the batch RTE diagnostic from each attempt. The proof response, its receipt
+and the enclosing check carry `RTE_GUARANTEED` or
+`RTE_DIAGNOSTICS_UNAVAILABLE` when applicable.
+
+Both routes report the assertion predicate and its source location when
+available. Batch diagnostics lack a function name and source column, so the
+finding has `function: null` and the location carries only a file and line.
 
 ### 3.4 Invented callee contracts
 

@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 
 use frama_c_mcp::frama_c::client::FramaCClient;
+use frama_c_mcp::mcp::server::bare_marker;
 use frama_c_mcp::state::SessionState;
 
 /// RAII guard that spawns a Frama-C server process and kills it on drop.
@@ -1081,7 +1082,7 @@ async fn test_comprehensive() {
         let st = state.read().await;
         // count and error_code are scalar globals
         let count_info = st.resolve_global("count").expect("count global not found");
-        assert!(count_info.declaration.starts_with("#G"), "global decl should start with #G");
+        assert!(bare_marker(&count_info.declaration).starts_with("#G"), "global decl should start with #G");
         let ec_info = st.resolve_global("error_code").expect("error_code global not found");
         assert_eq!(ec_info.typ, "int");
         println!("[ok] globals: count(decl={}), error_code(type={})", count_info.declaration, ec_info.typ);
@@ -1411,7 +1412,7 @@ async fn test_comprehensive() {
         let info = st.resolve_function("buf_push").unwrap();
         assert!(info.file.ends_with("test_comprehensive.c"));
         assert!(info.marker.starts_with("kf#"));
-        assert!(info.declaration.starts_with("#F"));
+        assert!(bare_marker(&info.declaration).starts_with("#F"));
         println!("[ok] buf_push: marker={}, decl={}, line={}", info.marker, info.declaration, info.line);
     }
 
@@ -1421,7 +1422,7 @@ async fn test_comprehensive() {
         let st = state.read().await;
         let info = st.resolve_global("error_code").unwrap();
         assert_eq!(info.typ, "int");
-        assert!(info.declaration.starts_with("#G"));
+        assert!(bare_marker(&info.declaration).starts_with("#G"));
         assert!(info.marker.starts_with("vi#"));
         println!("[ok] error_code: type={}, decl={}, marker={}", info.typ, info.declaration, info.marker);
     }
@@ -2075,36 +2076,14 @@ async fn test_loop_annotation_multi_clause() {
         .expect("execAddAnnotation spec failed");
     println!("[ok] Function contract added: {:?}", spec_result);
 
-    // 2. Find loop statement ID from printDeclaration (contains "while")
-    let decl = {
-        let st = _state.read().await;
-        let info = st.resolve_function("copy_counter").unwrap();
-        client
-            .get("kernel.ast.printDeclaration", serde_json::json!(info.declaration))
-            .await
-            .expect("printDeclaration failed")
-    };
-    let decl_str = serde_json::to_string(&decl).unwrap();
-    // printDeclaration contains "while (", so find the #s<N> before it
-    let loop_sid = {
-        let keyword = "while";
-        let pos = decl_str.find(keyword).expect("no 'while' in declaration");
-        let before = &decl_str[..pos];
-        let mut sid = None;
-        let mut search_from = 0;
-        while let Some(p) = before[search_from..].find("\"#s") {
-            let abs_pos = search_from + p;
-            let num_start = abs_pos + 3;
-            let num_end = (num_start..before.len())
-                .find(|&j| !before.as_bytes()[j].is_ascii_digit())
-                .unwrap_or(before.len());
-            if let Ok(n) = before[num_start..num_end].parse::<i64>() {
-                sid = Some(n);
-            }
-            search_from = abs_pos + 1;
-        }
-        sid.expect("could not find loop stmt in declaration")
-    };
+    // 2. Read the loop statement ID from the AST.
+    let effects = client
+        .get("plugins.ast-utils.getLoopEffects", serde_json::json!("copy_counter"))
+        .await
+        .expect("getLoopEffects failed");
+    let loops = effects.as_array().expect("expected loop effects");
+    assert_eq!(loops.len(), 1, "the fixture has one loop: {effects:?}");
+    let loop_sid = loops[0]["stmt_id"].as_i64().expect("missing loop statement id");
     println!("[ok] Loop stmt ID: {}", loop_sid);
 
     // 3. KEY TEST: Add multi-line loop annotation (5 clauses in one call)

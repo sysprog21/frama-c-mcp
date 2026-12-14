@@ -2824,6 +2824,7 @@ fn a_load_that_proves_runtime_errors_does_not_ask_the_kernel_for_them() {
         &["a.c".to_string()],
         &options,
         std::path::Path::new("/tmp/s.sock"),
+        &frama_c_mcp::mcp::server::rte_independence_for_banner(Some("33.0 (Arsenic)")),
     );
     assert!(
         !args.iter().any(|a| a == "-rte"),
@@ -2843,6 +2844,7 @@ fn a_load_that_proves_runtime_errors_does_not_ask_the_kernel_for_them() {
         &["a.c".to_string()],
         &with_machdep,
         std::path::Path::new("/tmp/s.sock"),
+        &frama_c_mcp::mcp::server::rte_independence_for_banner(Some("33.0 (Arsenic)")),
     );
     assert!(args.windows(2).any(|w| w == ["-machdep", "gcc_x86_64"]), "{args:?}");
 }
@@ -2853,16 +2855,101 @@ fn a_load_that_proves_runtime_errors_does_not_ask_the_kernel_for_them() {
 // for main's one call proved 5/5 with its goal never generated.
 #[test]
 fn the_main_process_generates_runtime_error_goals_regardless_of_eva() {
-    let args = frama_c_mcp::mcp::server::main_frama_c_args(
-        "frama-c",
-        &["a.c".to_string()],
-        &ProjectLoadOptions { rte: true, ..Default::default() },
-        std::path::Path::new("/tmp/s.sock"),
-    );
-    assert!(
-        args.iter().any(|a| a == frama_c_mcp::mcp::server::RTE_INDEPENDENT_OF_EVA),
-        "{args:?}"
-    );
+    use frama_c_mcp::mcp::server::{main_frama_c_args, rte_independence_for_banner, RTE_INDEPENDENT_OF_EVA};
+    let socket = std::path::Path::new("/tmp/s.sock");
+    let options = ProjectLoadOptions { rte: true, ..Default::default() };
+    for (banner, expect_flag) in [("32.1 (Germanium)", false), ("33.0 (Arsenic)", true)] {
+        let args = main_frama_c_args(
+            "frama-c",
+            &["a.c".to_string()],
+            &options,
+            socket,
+            &rte_independence_for_banner(Some(banner)),
+        );
+        assert_eq!(args.iter().any(|arg| arg == RTE_INDEPENDENT_OF_EVA), expect_flag, "{args:?}");
+        assert!(args.windows(2).any(|pair| pair == ["-server-socket", "/tmp/s.sock"]), "{args:?}");
+    }
+}
+
+// 32.1 rejects -rte-no-use-eva-results as an unknown option and has no Eva
+// results for the RTE generator to ignore, so only a banner that names
+// the verified 32.1 release omits it. Everything uncertain keeps it.
+#[test]
+fn the_eva_switch_is_omitted_only_for_a_banner_known_to_predate_it() {
+    use frama_c_mcp::mcp::server::{rte_independence_for_banner as f, RTE_INDEPENDENT_OF_EVA};
+    let kept = vec![RTE_INDEPENDENT_OF_EVA.to_string()];
+    assert!(f(Some("32.1 (Germanium)")).is_empty());
+    assert_eq!(f(Some("32.0")), kept);
+    assert_eq!(f(Some("33.0 (Arsenic)")), kept);
+    assert_eq!(f(Some("34.1")), kept);
+    assert_eq!(f(Some("not a version")), kept);
+    assert_eq!(f(None), kept);
+}
+
+#[cfg(unix)]
+fn version_stub(dir: &std::path::Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+// A script just written can be briefly busy when another test thread forks
+// while its write fd is still open, which is the kernel's doing and not the
+// probe's, so the stub tests retry that one error.
+#[cfg(unix)]
+async fn probe_stub(path: &str) -> Result<Vec<String>, String> {
+    let mut result = frama_c_mcp::mcp::server::probe_rte_independence(path).await;
+    for _ in 0..20 {
+        if !matches!(&result, Err(e) if e.contains("Text file busy")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        result = frama_c_mcp::mcp::server::probe_rte_independence(path).await;
+    }
+    result
+}
+
+// The probe itself, against stub binaries so no installed Frama-C decides it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_version_probe_decides_from_the_banner_and_errs_when_it_cannot_read_one() {
+    use frama_c_mcp::mcp::server::RTE_INDEPENDENT_OF_EVA;
+    let probe = probe_stub;
+    let dir = tempfile::tempdir().unwrap();
+    let old = version_stub(dir.path(), "old", "echo '32.1 (Germanium)'");
+    let new = version_stub(dir.path(), "new", "echo '33.0 (Arsenic)'");
+    let failing = version_stub(dir.path(), "failing", "echo '32.1'; exit 1");
+    let garbled = version_stub(dir.path(), "garbled", "echo 'hello'");
+    assert_eq!(probe(&old).await, Ok(vec![]));
+    assert_eq!(probe(&new).await, Ok(vec![RTE_INDEPENDENT_OF_EVA.to_string()]));
+    assert!(probe(&failing).await.is_err());
+    assert!(probe(&garbled).await.is_err());
+    assert!(probe(&dir.path().join("missing").display().to_string()).await.is_err());
+}
+
+// A hung binary is bounded rather than stalling the launch.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hung_version_probe_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let hung = version_stub(dir.path(), "hung", "sleep 600");
+    let probe = || {
+        frama_c_mcp::mcp::server::probe_rte_independence_within(
+            &hung,
+            std::time::Duration::from_millis(200),
+        )
+    };
+    let mut result = probe().await;
+    for _ in 0..20 {
+        if !matches!(&result, Err(e) if e.contains("Text file busy")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        result = probe().await;
+    }
+    assert_eq!(result, Err("timed out".to_string()));
 }
 
 // The advertised model list is what Frama-C documents; this server validates
@@ -3261,6 +3348,8 @@ async fn a_smoke_probe_does_not_forward_the_property_filter() {
             rte: true,
             model: None,
             functions: &["target".to_string()],
+            dead_call: true,
+            native_defaults: false,
             run: &json!({}),
         },
     )
@@ -3270,7 +3359,9 @@ async fn a_smoke_probe_does_not_forward_the_property_filter() {
     assert!(
         probe["command"]
             .as_array()
-            .is_some_and(|args| args.iter().all(|arg| arg != "-wp-prop")),
+            .is_some_and(|args| args.iter().all(|arg| {
+                arg.as_str().is_some_and(|arg| arg != "-wp-prop" && !arg.starts_with("-wp-prop="))
+            })),
         "the probe forwarded a property filter, which removes every smoke goal: {probe:?}"
     );
 
@@ -3289,6 +3380,39 @@ async fn a_smoke_probe_does_not_forward_the_property_filter() {
                 .is_some_and(|args| args.iter().any(|arg| arg == flag)),
             "{flag} is absent: {probe:?}"
         );
+    }
+}
+
+/// The dead-call switch reaches the smoke probe's argv only when it is off.
+///
+/// On is WP's default and every existing caller passes it, so the flag must be
+/// absent then: adding it unasked would drop goals from checks that never
+/// chose to lose them. Off passes -wp-no-smoke-dead-call, the option a native
+/// gate uses so that only unreachable code is counted.
+#[tokio::test]
+async fn a_smoke_probe_drops_dead_call_goals_only_when_asked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fake = write_executable(dir.path(), "#!/bin/sh\nexit 0\n");
+    let options = frama_c_mcp::mcp::server::ProjectLoadOptions::default();
+    for (dead_call, expect_flag) in [(true, false), (false, true)] {
+        let probe = frama_c_mcp::mcp::server::wpcli::run_wp_smoke_probe(
+            &fake,
+            frama_c_mcp::mcp::server::wpcli::SmokeProbeRequest {
+                files: &["a.c".to_string()],
+                project_options: &options,
+                rte: false,
+                model: None,
+                functions: &["target".to_string()],
+                dead_call,
+                native_defaults: false,
+                run: &json!({}),
+            },
+        )
+        .await;
+        let has_flag = probe["command"]
+            .as_array()
+            .is_some_and(|args| args.iter().any(|arg| arg == "-wp-no-smoke-dead-call"));
+        assert_eq!(has_flag, expect_flag, "dead_call {dead_call}: {probe:?}");
     }
 }
 
@@ -3771,6 +3895,12 @@ fn pointer_formation_checks_travel_with_the_load() {
     let identity = |o: &ProjectLoadOptions| frama_c_mcp::mcp::server::receipt::project_load_identity(o);
     assert_eq!(identity(&plain), identity(&ProjectLoadOptions { rte: true, ..Default::default() }));
     assert_ne!(identity(&plain), identity(&asked));
+
+    // Coverage is a sibling of the hashed config, never inside it.
+    assert_eq!(wp_response(WpRun { tasks: json!({}), report: None, goals: None })["rte_coverage"]["pointer_formation"]["enabled"], false);
+    assert_eq!(frama_c_mcp::mcp::server::rte_coverage(true)["pointer_formation"]["enabled"], true);
+    let response = wp_response(WpRun { tasks: json!({}), report: None, goals: None });
+    assert!(response["effective_wp_config"].get("rte_coverage").is_none());
 }
 
 // A step budget reaches the reproducing command line and the effective config
@@ -3824,6 +3954,16 @@ fn an_unproved_terminates_goal_is_a_missing_measure_not_a_slow_prover() {
         "normalized_status": "timeout",
     });
     let finding = classify_wp_failure_from_goal(&goal, Some("spin"));
+    assert_eq!(finding["category"], "termination_unproved", "{finding}");
+
+    let selenium = json!({
+        "wpo": "typed_bubble_sort_terminates",
+        "name": "Termination-condition",
+        "status": "UNKNOWN",
+        "normalized_status": "unknown",
+        "predicate": "requires the loops to terminate",
+    });
+    let finding = classify_wp_failure_from_goal(&selenium, Some("bubble_sort"));
     assert_eq!(finding["category"], "termination_unproved", "{finding}");
 
     // A terminates goal whose backend failed is a backend fault, not a missing
@@ -3884,6 +4024,87 @@ fn builtin_models_are_a_private_force_include() {
     assert_eq!(identity(&plain), identity(&ProjectLoadOptions::default()));
     let with = ProjectLoadOptions { builtin_models: Some(builtin_models_digest()), ..Default::default() };
     assert_ne!(identity(&plain), identity(&with));
+}
+
+// Inlining is a kernel load option, so the main spawn and the commands over
+// files on disk carry it, comma-joined after the other load options. A probe
+// over the printed AST must not: that source no longer holds the inlined
+// function, and Frama-C aborts on a name it cannot find.
+#[test]
+fn inlined_calls_reach_the_spawn_and_not_a_printed_ast_probe() {
+    use frama_c_mcp::mcp::server::analysis::printed_source_options;
+    use frama_c_mcp::mcp::server::{main_frama_c_args, project_cli_args};
+    let options = ProjectLoadOptions {
+        machdep: Some("gcc_x86_64".to_string()),
+        inline_calls: vec!["unbind".to_string(), "drop".to_string()],
+        ..Default::default()
+    };
+    let spawn = main_frama_c_args(
+        "frama-c",
+        &["a.c".to_string()],
+        &options,
+        std::path::Path::new("/tmp/s.sock"),
+        &[],
+    );
+    assert!(spawn.windows(2).any(|w| w == ["-inline-calls", "unbind,drop"]), "{spawn:?}");
+    assert!(project_cli_args(&options).windows(2).any(|w| w == ["-inline-calls", "unbind,drop"]));
+
+    let probe = printed_source_options(&options);
+    assert!(probe.inline_calls.is_empty());
+    assert!(!project_cli_args(&probe).iter().any(|a| a == "-inline-calls"));
+    assert_eq!(probe.machdep.as_deref(), Some("gcc_x86_64"), "the machine model still survives");
+
+    let plain = main_frama_c_args("frama-c", &["a.c".to_string()], &ProjectLoadOptions::default(), std::path::Path::new("/tmp/s.sock"), &[]);
+    assert!(!plain.iter().any(|a| a == "-inline-calls"), "{plain:?}");
+}
+
+// A load that inlines proves a different program, so it is a different load:
+// the respawn comparison and the receipt identity both see it, and a receipt
+// made without it keeps the digest it had because the key is absent, not null.
+#[test]
+fn inlined_calls_are_part_of_the_load_identity_only_when_set() {
+    let identity = |o: &ProjectLoadOptions| frama_c_mcp::mcp::server::receipt::project_load_identity(o);
+    let plain = ProjectLoadOptions { rte: true, ..Default::default() };
+    assert!(identity(&plain).get("inline_calls").is_none(), "{}", identity(&plain));
+
+    let inlined = ProjectLoadOptions { inline_calls: vec!["f".to_string()], ..plain.clone() };
+    assert_ne!(plain, inlined, "the respawn check compares these values");
+    assert_ne!(identity(&plain), identity(&inlined));
+    assert_eq!(identity(&inlined)["inline_calls"], serde_json::json!(["f"]));
+    let inlined_identity = identity(&inlined);
+    let last = inlined_identity.as_object().unwrap().keys().next_back().map(String::as_str);
+    assert_eq!(last, Some("inline_calls"), "appended last");
+
+    let cleared = ProjectLoadOptions { inline_calls: Vec::new(), ..inlined };
+    assert_eq!(plain, cleared);
+    assert_eq!(identity(&plain), identity(&cleared));
+}
+
+// A legacy profile cannot declare inlining, so it never describes a load that
+// inlines; and the names become one argument, so they are held to identifiers.
+#[test]
+fn inlined_calls_are_refused_where_a_legacy_profile_cannot_vouch_for_them() {
+    let profile = frama_c_mcp::state::VerificationProfile {
+        sources: vec!["src/target.c".into()],
+        ..Default::default()
+    };
+    let files = ["src/target.c".to_string()];
+    let inlined = ProjectLoadOptions { inline_calls: vec!["f".to_string()], ..Default::default() };
+    assert!(!profile_matches_loaded_project(&profile, &files, &inlined));
+    assert!(profile_matches_loaded_project(&profile, &files, &ProjectLoadOptions::default()));
+}
+
+#[test]
+fn an_inlined_name_that_could_change_the_argument_is_refused() {
+    use frama_c_mcp::mcp::server::project::validate_project_options;
+    let with = |names: &[&str]| ProjectLoadOptions {
+        inline_calls: names.iter().map(|n| n.to_string()).collect(),
+        ..Default::default()
+    };
+    assert!(validate_project_options(&with(&["_ac_channel_unbind_message", "f2"])).is_ok());
+    for bad in ["", "-f", "a,b", "2f", "a b", "a;b"] {
+        assert!(validate_project_options(&with(&[bad])).is_err(), "{bad:?}");
+    }
 }
 
 // Stub bodies come from the printed signature, the splice refuses any shape the

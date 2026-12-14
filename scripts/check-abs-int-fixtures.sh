@@ -9,10 +9,10 @@ frama_c="${FRAMA_C_BIN:-frama-c}"
 version="$(wp_gate_frama_c_version "$frama_c" "abs-int fixtures")" || exit 1
 
 case "$version" in
-    31.0 | 33.0) ;;
+    31.0 | 33.0 | 34.0~beta) ;;
     *)
         echo "Unsupported Frama-C version: $version" >&2
-        echo "Supported versions are 31.0 and 33.0." >&2
+        echo "Supported versions are 31.0, 33.0 and 34.0~beta." >&2
         exit 1
         ;;
 esac

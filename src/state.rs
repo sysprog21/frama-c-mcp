@@ -37,6 +37,16 @@ pub fn proof_receipt_evidence_error(
             crate::mcp::server::receipt::RECEIPT_RECOVERY_NOTE
         ));
     }
+
+    // A recipe run has no settings profile to be compared against, so storing
+    // it would file a proof under a target it was never checked to match.
+    if receipt.pointer("/reported/recipe").is_some() {
+        return Some(
+            "proof_receipt is from a recipe run, which is not stored as a conclusion yet: a \
+             conclusion is checked against a settings profile and a recipe has none"
+                .to_string(),
+        );
+    }
     let expected_shape = crate::mcp::server::receipt::receipt_shape();
     if schema != Some(RECEIPT_SCHEMA) || shape != expected_shape {
         return Some(format!(
@@ -581,6 +591,253 @@ pub fn parse_verification_profiles(
     Ok(profiles)
 }
 
+/// A proof track the project's own command line defines, held as the argument
+/// vectors its gate runs instead of as settings extracted from them.
+///
+/// A settings profile can only say what its author remembered to transcribe,
+/// and a vector cannot disagree with itself. A recipe therefore carries the
+/// vectors and nothing else that describes a run: any settings key beside
+/// "runs" is refused.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeProfile {
+    /// The directory the vectors' relative paths are read against.
+    pub root: String,
+    pub runs: Vec<RecipeRun>,
+
+    /// Checks the target's own command runs that this server does not, as for
+    /// a settings profile.
+    #[serde(default)]
+    pub build_gates: Vec<String>,
+}
+
+/// One native command of a track: a name, its exact vector, and what the gate
+/// expects of it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeRun {
+    pub name: String,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub expect: RecipeExpect,
+
+    /// The only place a recipe says this server will run something other than
+    /// the native vector.
+    #[serde(default)]
+    pub deviations: Vec<Deviation>,
+
+    /// Options the socket route cannot apply and a measurement showed do not
+    /// change the goal set.
+    #[serde(default)]
+    pub inert_omissions: Vec<InertOmission>,
+}
+
+/// What the native gate requires of a run. Both absent means the recipe
+/// declares no expectation, which a result says rather than implies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeExpect {
+    /// A floor on the obligations generated, as for a settings profile.
+    pub min_goals: Option<u32>,
+
+    /// The number of failed smoke tests the gate expects.
+    pub unreachable: Option<u32>,
+}
+
+/// One token sequence of the vector replaced by another, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deviation {
+    pub replace: Vec<String>,
+    pub with: Vec<String>,
+    pub reason: String,
+}
+
+/// One token sequence left unapplied, with the measurement that justifies it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InertOmission {
+    pub tokens: Vec<String>,
+    pub measured: String,
+}
+
+/// Both kinds of registered profile, parsed from one body.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ParsedProfiles {
+    pub legacy: BTreeMap<String, VerificationProfile>,
+    pub recipe: BTreeMap<String, RecipeProfile>,
+}
+
+/// Read a profile registry whose entries are either settings profiles or
+/// recipes. A body with a "runs" key is a recipe; any other body is read by
+/// parse_verification_profiles exactly as before.
+///
+/// All or nothing: one bad entry, of either kind, registers neither map.
+pub fn parse_profile_registry(value: &serde_json::Value) -> Result<ParsedProfiles, String> {
+    let is_recipe = |body: &serde_json::Value| body.as_object().is_some_and(|o| o.contains_key("runs"));
+    let Some(object) = value.as_object().filter(|o| !o.is_empty()) else {
+        // Not an object, or empty: the legacy parser owns those messages.
+        return parse_verification_profiles(value).map(|legacy| ParsedProfiles { legacy, recipe: BTreeMap::new() });
+    };
+    let (recipes, settings): (serde_json::Map<_, _>, serde_json::Map<_, _>) =
+        object.iter().map(|(k, v)| (k.clone(), v.clone())).partition(|(_, body)| is_recipe(body));
+    let legacy = if settings.is_empty() {
+        BTreeMap::new()
+    } else {
+        parse_verification_profiles(&serde_json::Value::Object(settings))?
+    };
+    let mut recipe = BTreeMap::new();
+    for (name, body) in recipes {
+        let mut profile: RecipeProfile =
+            serde_json::from_value(body).map_err(|e| format!("profile \"{name}\": {e}"))?;
+        validate_recipe_profile(&name, &mut profile)?;
+        recipe.insert(name, profile);
+    }
+    Ok(ParsedProfiles { legacy, recipe })
+}
+
+fn validate_recipe_profile(profile_name: &str, profile: &mut RecipeProfile) -> Result<(), String> {
+    if profile.root.trim().is_empty() {
+        return Err(format!("profile \"{profile_name}\": root is blank"));
+    }
+    for gate in profile.build_gates.iter_mut() {
+        let trimmed = gate.trim();
+        if trimmed.is_empty() {
+            return Err(format!("profile \"{profile_name}\" has a blank entry in build_gates"));
+        }
+        *gate = trimmed.to_string();
+    }
+    if profile.runs.is_empty() {
+        return Err(format!("profile \"{profile_name}\": runs is empty, so there is nothing to run"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for run in profile.runs.iter_mut() {
+        run.name = run.name.trim().to_string();
+        let at = format!("profile \"{profile_name}\", run \"{}\"", run.name);
+        if run.name.is_empty() {
+            return Err(format!("profile \"{profile_name}\": a run has a blank name"));
+        }
+        if seen.contains(&run.name) {
+            return Err(format!("{at}: the name is used twice"));
+        }
+        seen.push(run.name.clone());
+        validate_recipe_run(&at, &profile.root, run)?;
+    }
+    Ok(())
+}
+
+fn validate_recipe_run(at: &str, root: &str, run: &RecipeRun) -> Result<(), String> {
+    if run.argv.is_empty() {
+        return Err(format!("{at}: argv is empty"));
+    }
+    if let Some(token) = run.argv.iter().find(|t| t.trim().is_empty() || t.contains("$(")) {
+        return Err(format!(
+            "{at}: argv token {token:?} is blank or an unexpanded command substitution; \
+             emit the expanded vector"
+        ));
+    }
+    // A vector with no source file would fall back to whatever the session has
+    // loaded, which is not the run it describes.
+    if !run.argv.iter().any(|t| !t.starts_with('-') && t.ends_with(".c")) {
+        return Err(format!("{at}: argv names no source file ending in .c"));
+    }
+    if run.expect.min_goals == Some(0) {
+        return Err(format!("{at}: min_goals 0 checks nothing; omit it to declare no floor"));
+    }
+    let deviated = deviated_argv(&run.argv, &run.deviations).map_err(|e| format!("{at}: {e}"))?;
+    let interpreted = crate::mcp::server::recipe::interpret(&deviated, root, &run.inert_omissions)
+        .map_err(|e| format!("{at}: {e}"))?;
+    interpreted.validate_run(&run.expect).map_err(|e| format!("{at}: {e}"))?;
+    Ok(())
+}
+
+/// Whether tokens[start..end] is made of whole options: it opens on an option
+/// or a source file and the next token does too. A token a known option takes
+/// as its operand never opens anything, even when it ends in .c, so a sequence
+/// that splits an option from its operand fails. An option the interpreter does
+/// not know is taken to have no operand, and the token after it counts as a
+/// source file only when it ends in .c.
+fn on_option_boundaries(tokens: &[String], start: usize, end: usize) -> bool {
+    let mut opens = vec![false; tokens.len()];
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token.starts_with('-') {
+            opens[i] = true;
+            i += 1 + crate::mcp::server::recipe::operand_count(token);
+        } else {
+            opens[i] = token.ends_with(".c");
+            i += 1;
+        }
+    }
+    opens[start] && opens.get(end).copied().unwrap_or(true)
+}
+
+/// Where a contiguous token sequence occurs exactly once, or why not.
+fn unique_match(tokens: &[String], needle: &[String], what: &str) -> Result<usize, String> {
+    if needle.is_empty() {
+        return Err(format!("{what} is empty"));
+    }
+    let hits: Vec<usize> = (0..=tokens.len().saturating_sub(needle.len()))
+        .filter(|&i| tokens.len() >= needle.len() && tokens[i..i + needle.len()] == *needle)
+        .collect();
+    match hits.as_slice() {
+        [at] if on_option_boundaries(tokens, *at, at + needle.len()) => Ok(*at),
+        [at] => Err(format!(
+            "{what} {needle:?} splits an option from its operand at token {at}; name whole options"
+        )),
+        [] => Err(format!("{what} {needle:?} does not occur in the vector")),
+        many => Err(format!("{what} {needle:?} occurs {} times, so it names no one place", many.len())),
+    }
+}
+
+/// The vector after its deviations, applied in listed order, each to the
+/// vector the earlier ones left. A deviation must match exactly once, on whole
+/// options, and cannot touch tokens an earlier deviation inserted.
+pub fn deviated_argv(argv: &[String], deviations: &[Deviation]) -> Result<Vec<String>, String> {
+    let mut tokens = argv.to_vec();
+    let mut inserted = vec![false; tokens.len()];
+    for (n, d) in deviations.iter().enumerate() {
+        let what = format!("deviation {n} replace");
+        if d.reason.trim().is_empty() {
+            return Err(format!("deviation {n} has a blank reason"));
+        }
+        if d.replace == d.with {
+            return Err(format!("deviation {n} replaces {:?} with itself", d.replace));
+        }
+        let at = unique_match(&tokens, &d.replace, &what)?;
+        if inserted[at..at + d.replace.len()].iter().any(|&b| b) {
+            return Err(format!("{what} overlaps tokens an earlier deviation inserted"));
+        }
+        tokens.splice(at..at + d.replace.len(), d.with.iter().cloned());
+        inserted.splice(at..at + d.replace.len(), std::iter::repeat_n(true, d.with.len()));
+    }
+    Ok(tokens)
+}
+
+/// The token ranges of the vector that each omission names, in vector order.
+/// Each must match exactly once on whole options, carry a measurement, and not
+/// overlap another.
+pub fn omission_spans(
+    vector: &[String],
+    omissions: &[InertOmission],
+) -> Result<Vec<(usize, usize)>, String> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (n, o) in omissions.iter().enumerate() {
+        if o.measured.trim().is_empty() {
+            return Err(format!("inert omission {n} has a blank measured text"));
+        }
+        let at = unique_match(vector, &o.tokens, &format!("inert omission {n} tokens"))?;
+        let span = (at, at + o.tokens.len());
+        if spans.iter().any(|&(a, b)| span.0 < b && a < span.1) {
+            return Err(format!("inert omission {n} overlaps another"));
+        }
+        spans.push(span);
+    }
+    spans.sort_unstable();
+    Ok(spans)
+}
+
 #[derive(Debug, Default)]
 pub struct SessionState {
     pub project_loaded: bool,
@@ -613,6 +870,11 @@ pub struct SessionState {
     /// Session-scoped rather than persisted: they describe the build system as
     /// it is now, and a stale copy is the drift they exist to prevent.
     pub verification_profiles: BTreeMap<String, VerificationProfile>,
+
+    /// The recipe profiles registered beside them, replaced under the same
+    /// guard. A second map rather than a variant of the first, so the readers
+    /// of verification_profiles keep seeing only settings profiles.
+    pub recipe_profiles: BTreeMap<String, RecipeProfile>,
     pub verification_profiles_source: Option<String>,
     /// Receipts this session produced, keyed by their sha256: the goal set for
     /// get_wp_goals {since} to diff against, and the receipt body itself so

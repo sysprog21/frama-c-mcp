@@ -2244,3 +2244,178 @@ fn a_trimmed_summary_receipt_is_refused_with_the_sha256_route() {
     assert!(error.contains("proof_receipt_sha256"), "no route given: {error}");
     assert!(!error.contains("field shape"), "blamed the shape instead: {error}");
 }
+
+// The sched-pop smoke command as its gate runs it, written out as a recipe.
+fn sched_smoke_run() -> serde_json::Value {
+    json!({
+        "name": "smoke",
+        "argv": [
+            "-machdep", "gcc_x86_32", "-no-warn-unaligned-pointer", "-wp", "-wp-rte",
+            "-wp-prover", "alt-ergo,z3", "-wp-timeout", "5",
+            "-wp-warn-key", "pedantic-assigns=inactive",
+            "-cpp-extra-args=-I ../../include -DAC_CONFIG_WAITQ=1",
+            "-wp-prover", "z3", "-wp-model", "Typed+cast", "-wp-smoke-tests",
+            "-wp-prop=-@terminates", "-wp-fct", "_ac_sched_pop_prio_unlocked,ac_event_log",
+            "sched-driver.c"
+        ],
+        "expect": {"unreachable": 5}
+    })
+}
+
+fn registry_with(run: serde_json::Value) -> serde_json::Value {
+    json!({"sched": {"root": "tools/frama-c", "runs": [run]}})
+}
+
+fn with_key(mut run: serde_json::Value, key: &str, value: serde_json::Value) -> serde_json::Value {
+    run[key] = value;
+    run
+}
+
+// A registry may mix both kinds; a body with runs is a recipe and every other
+// body keeps the settings parser's meaning.
+#[test]
+fn a_registry_holds_recipes_beside_settings_profiles() {
+    let parsed = parse_profile_registry(&json!({
+        "sched": {"root": "tools/frama-c", "build_gates": [" cov "], "runs": [sched_smoke_run()]},
+        "elf": {"functions": ["f"], "model": "caveat"}
+    }))
+    .expect("both kinds register");
+    assert_eq!(parsed.legacy.keys().collect::<Vec<_>>(), ["elf"]);
+    let recipe = &parsed.recipe["sched"];
+    assert_eq!(recipe.build_gates, ["cov"]);
+    assert_eq!(recipe.runs[0].expect, RecipeExpect { min_goals: None, unreachable: Some(5) });
+    assert!(recipe.runs[0].deviations.is_empty() && recipe.runs[0].inert_omissions.is_empty());
+
+    // A registry of settings alone is what it always was.
+    let legacy_only = parse_profile_registry(&json!({"elf": {"functions": ["f"]}})).unwrap();
+    assert!(legacy_only.recipe.is_empty() && legacy_only.legacy.len() == 1);
+    assert!(parse_profile_registry(&json!({})).is_err());
+    assert!(parse_profile_registry(&json!([])).is_err());
+}
+
+// One bad entry of either kind registers nothing, and each refusal names the
+// profile and run so a build system can find the line.
+#[test]
+fn a_recipe_is_refused_when_its_vector_cannot_be_trusted() {
+    let refused = |registry: serde_json::Value, needle: &str| {
+        let err = parse_profile_registry(&registry).unwrap_err();
+        assert!(err.contains(needle), "wanted {needle:?} in {err}");
+    };
+    let run = sched_smoke_run;
+    refused(json!({"s": {"root": "r", "runs": [run()], "model": "Typed"}}), "model");
+    refused(json!({"s": {"runs": [run()]}}), "root");
+    refused(json!({"s": {"root": " ", "runs": [run()]}}), "root is blank");
+    refused(json!({"s": {"root": "r", "runs": []}}), "runs is empty");
+    refused(json!({"s": {"root": "r", "runs": [run(), run()]}}), "used twice");
+    refused(registry_with(with_key(run(), "argv", json!([]))), "argv is empty");
+    refused(registry_with(with_key(run(), "argv", json!(["-wp", "-wp-rte"]))), "no source file");
+    refused(registry_with(with_key(run(), "argv", json!(["-wp", "$(CFILES)", "a.c"]))), "command substitution");
+    refused(registry_with(with_key(run(), "expect", json!({"min_goals": 0}))), "checks nothing");
+    refused(registry_with(with_key(run(), "expect", json!({"min_goals": 1}))), "expect.min_goals");
+    refused(registry_with(with_key(run(), "argv", json!(["-wp", "a.c"]))), "expect.unreachable");
+    refused(registry_with(with_key(run(), "argv", json!(["a.c"]))), "must enable WP");
+    refused(registry_with(with_key(run(), "argv", json!(["-wp", "-no-wp", "a.c"]))), "must enable WP");
+    refused(registry_with(with_key(run(), "deviations", json!([
+        {"replace": ["-wp-smoke-tests"], "with": [], "reason": "run proof only"}
+    ]))), "expect.unreachable");
+    refused(registry_with(with_key(run(), "extra", json!(1))), "extra");
+
+    // One bad recipe takes a good settings profile down with it.
+    refused(
+        json!({"elf": {"functions": ["f"]}, "s": {"root": "r", "runs": []}}),
+        "runs is empty",
+    );
+    let at = parse_profile_registry(&registry_with(with_key(run(), "argv", json!([])))).unwrap_err();
+    assert!(at.contains("profile \"sched\", run \"smoke\""), "{at}");
+}
+
+#[test]
+fn deviations_replace_whole_options_exactly_once() {
+    let argv: Vec<String> = ["-wp", "-wp-timeout", "5", "-wp-prover", "z3", "a.c"].map(String::from).to_vec();
+    let dev = |replace: &[&str], with: &[&str], reason: &str| Deviation {
+        replace: replace.iter().map(|s| s.to_string()).collect(),
+        with: with.iter().map(|s| s.to_string()).collect(),
+        reason: reason.to_string(),
+    };
+    let out = deviated_argv(&argv, &[dev(&["-wp-timeout", "5"], &["-wp-timeout", "10"], "slow goal")]).unwrap();
+    assert_eq!(out, ["-wp", "-wp-timeout", "10", "-wp-prover", "z3", "a.c"]);
+    assert_eq!(deviated_argv(&argv, &[]).unwrap(), argv);
+
+    let refuses = |devs: &[Deviation], needle: &str| {
+        let err = deviated_argv(&argv, devs).unwrap_err();
+        assert!(err.contains(needle), "wanted {needle:?} in {err}");
+    };
+    refuses(&[dev(&["-wp-timeout", "5"], &["-wp-timeout", "5"], "same")], "with itself");
+    refuses(&[dev(&["-wp-nothing"], &["-wp"], "absent")], "does not occur");
+    refuses(&[dev(&["-wp-timeout", "5"], &["-wp-timeout", "9"], "  ")], "blank reason");
+    refuses(&[dev(&["5"], &["9"], "operand only")], "splits an option");
+    refuses(&[dev(&["-wp-timeout"], &["-wp-steps"], "name only")], "splits an option");
+
+    // An operand that ends in .c is still an operand, and a source file is not.
+    let with_fct: Vec<String> = ["-wp", "-wp-fct", "x.c", "a.c"].map(String::from).to_vec();
+    let operand_only = deviated_argv(&with_fct, &[dev(&["x.c"], &["y.c"], "operand")]);
+    assert!(operand_only.unwrap_err().contains("splits an option"));
+    let source = deviated_argv(&with_fct, &[dev(&["a.c"], &["b.c"], "other source")]).unwrap();
+    assert_eq!(source, ["-wp", "-wp-fct", "x.c", "b.c"]);
+    refuses(&[dev(&[], &["-wp"], "empty")], "is empty");
+
+    // A later deviation cannot rewrite what an earlier one wrote.
+    refuses(
+        &[
+            dev(&["-wp-timeout", "5"], &["-wp-timeout", "10"], "one"),
+            dev(&["-wp-timeout", "10"], &["-wp-timeout", "20"], "two"),
+        ],
+        "overlaps",
+    );
+
+    // Twice in the vector names no one place.
+    let twice: Vec<String> = ["-wp", "-wp", "a.c"].map(String::from).to_vec();
+    assert!(deviated_argv(&twice, &[dev(&["-wp"], &["-wp-rte"], "r")]).unwrap_err().contains("2 times"));
+}
+
+#[test]
+fn inert_omissions_name_measured_whole_options() {
+    let vector: Vec<String> = ["-no-warn-unaligned-pointer", "-wp-warn-key", "k=v", "a.c"].map(String::from).to_vec();
+    let omit = |tokens: &[&str], measured: &str| InertOmission {
+        tokens: tokens.iter().map(|s| s.to_string()).collect(),
+        measured: measured.to_string(),
+    };
+    let spans = omission_spans(
+        &vector,
+        &[omit(&["-wp-warn-key", "k=v"], "80/80 either way"), omit(&["-no-warn-unaligned-pointer"], "80/80")],
+    )
+    .unwrap();
+    assert_eq!(spans, [(0, 1), (1, 3)], "in vector order");
+
+    let err = |omissions: &[InertOmission]| omission_spans(&vector, omissions).unwrap_err();
+    assert!(err(&[omit(&["-no-warn-unaligned-pointer"], " ")]).contains("blank measured"));
+    assert!(err(&[omit(&["-wp-warn-key"], "m")]).contains("splits an option"));
+    assert!(err(&[omit(&["-wp-warn-key", "k=v"], "m"), omit(&["-wp-warn-key", "k=v"], "m")]).contains("overlaps"));
+    assert!(err(&[omit(&["-nope"], "m")]).contains("does not occur"));
+}
+
+// A recipe name is registered but is not a settings profile, so the refusal
+// says so instead of sending the caller to register what exists.
+#[test]
+fn a_recipe_name_is_refused_where_a_settings_profile_is_wanted() {
+    use frama_c_mcp::mcp::server::unknown_verify_profile;
+    let parsed = parse_profile_registry(&registry_with(sched_smoke_run())).unwrap();
+    let state = SessionState { recipe_profiles: parsed.recipe, ..Default::default() };
+    let recipe = unknown_verify_profile("sched", &state).to_string();
+    assert!(recipe.contains("recipe profile"), "{recipe}");
+    let unknown = unknown_verify_profile("other", &state).to_string();
+    assert!(unknown.contains("no verify_profile named"), "{unknown}");
+}
+
+// A receipt a recipe run produced is not stored as a conclusion: there is no
+// settings profile to compare it against, so it would be filed under a target
+// it was never checked to match. Refused before the shape and hash are read.
+#[test]
+fn a_recipe_receipt_is_not_stored_as_a_conclusion() {
+    let receipt = json!({"reported": {"recipe": {"profile": "p", "run": "r"}}});
+    let error = proof_receipt_evidence_error(&receipt, 3, "f").expect("a recipe receipt is not stored");
+    assert!(error.contains("recipe run"), "{error}");
+    let plain = json!({"reported": {"failure_kind": null}});
+    let error = proof_receipt_evidence_error(&plain, 3, "f").expect("still not a valid receipt");
+    assert!(!error.contains("recipe run"), "{error}");
+}

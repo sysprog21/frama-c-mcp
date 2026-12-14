@@ -133,6 +133,10 @@ fn compile_args(
         unsigned_rte_skipped: _,
         pointer_rte_requested: _,
         builtin_models: _,
+
+        // E-ACSL instruments the program as loaded, and a recipe never asks
+        // for it, so the setting has no meaning on this route.
+        inline_calls: _,
     } = project_options;
 
     let mut args = vec![

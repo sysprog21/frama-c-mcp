@@ -87,6 +87,59 @@ pub fn render_sequent(raw_vc_text: &serde_json::Value) -> String {
     out
 }
 
+/// Whether a VC carries a sequent worth reading: a goal formula to prove.
+///
+/// Hypotheses alone do not count, and neither does their absence: a goal with
+/// nothing above the line is still a sequent. Without a goal there is nothing
+/// below it, and `render_sequent` says "(no goal reported)".
+fn vc_sequent_available(vc: &serde_json::Value) -> bool {
+    vc.get("raw_vc_text")
+        .and_then(|raw| raw.get("goal"))
+        .or_else(|| vc.get("goal"))
+        .and_then(|goal| goal.as_str())
+        .is_some_and(|goal| !goal.trim().is_empty())
+}
+
+/// The few fields that make one failing VC triageable without a second call.
+///
+/// `related_acsl_clause`, `source_location` and `failure_classification` are
+/// already on the VC. This adds the clause identity, how to find an unnamed
+/// one, the goal's own normalized status verbatim (never re-bucketed, so
+/// invalid, cancelled, vacuous-valid and the rest keep their spelling),
+/// whether a sequent exists, and a static `next` token. The prose lives in
+/// docs/agent-playbook.md.
+pub fn vc_triage(vc: &serde_json::Value) -> serde_json::Value {
+    let clause = vc.get("related_acsl_clause").or_else(|| vc.get("clause"));
+    let kind = clause
+        .and_then(|clause| clause.get("kind"))
+        .and_then(|value| value.as_str())
+        .or_else(|| vc.get("goal_kind").and_then(|value| value.as_str()))
+        .unwrap_or("unknown");
+    let name = clause
+        .and_then(|clause| clause.get("property_names"))
+        .and_then(|names| names.as_array())
+        .and_then(|names| names.iter().find_map(|name| name.as_str()))
+        .filter(|name| !name.is_empty());
+    let line = crate::mcp::wpout::vc_source_line(vc);
+    let sequent_available = vc_sequent_available(vc);
+
+    let mut triage = json!({
+        "clause": {"kind": kind, "name": name, "line": line},
+        "status": crate::mcp::status::normalized_or_derived(vc),
+        "sequent_available": sequent_available,
+        "next": if sequent_available { "read_sequent" } else { "read_wp_print_or_annotation" },
+    });
+    if name.is_none() {
+        let locate = if line.is_some() {
+            "kind_and_line"
+        } else {
+            "kind_and_goal_text"
+        };
+        triage["locate"] = json!(locate);
+    }
+    triage
+}
+
 /// The normalized status of a property row, which is what has to be judged
 /// rather than the raw `status`: EVA spells never-tried `never_tried` while the
 /// rest of the server spells it `noresult`.

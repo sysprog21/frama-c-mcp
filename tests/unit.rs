@@ -33,6 +33,8 @@ mod error;
 mod project;
 #[path = "unit/propose.rs"]
 mod propose;
+#[path = "unit/recipe.rs"]
+mod recipe;
 #[path = "unit/server.rs"]
 mod server;
 #[path = "unit/state.rs"]

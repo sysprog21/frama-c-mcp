@@ -1147,6 +1147,29 @@ fn process_metadata_payload(process: ProcessMetadata) -> serde_json::Value {
     })
 }
 
+/// The namespace Frama-C 34 puts in front of every AST marker it emits:
+/// "code:#F28" where 33 says "#F28".
+const MARKER_NAMESPACE: &str = "code:";
+
+/// A marker without the optional 34 namespace, for the local logic that reads
+/// its type letter or compares it with a marker built here.
+///
+/// Markers themselves travel to and from the server untouched, in whichever
+/// form it used, so a request echoes exactly what the server printed. Only a
+/// leading "code:" is removed, and only when a "#" follows it, so text that
+/// merely starts with those letters is returned as it is.
+pub fn bare_marker(marker: &str) -> &str {
+    split_marker_namespace(marker).1
+}
+
+fn split_marker_namespace(marker: &str) -> (&str, &str) {
+    let bare = marker.strip_prefix(MARKER_NAMESPACE).filter(|rest| rest.starts_with('#'));
+    match bare {
+        Some(bare) => (MARKER_NAMESPACE, bare),
+        None => ("", marker),
+    }
+}
+
 /// What a Frama-C marker prefix says the marker is.
 ///
 /// Only the two an agent acts on are named. `#s` is a statement, the one that
@@ -1158,7 +1181,7 @@ pub fn marker_kind(marker: Option<&str>) -> &'static str {
     match marker {
         None => "none",
         Some(marker) if marker_stmt_id(marker).is_some() => "statement",
-        Some(marker) if marker.starts_with("#v") => "declaration",
+        Some(marker) if bare_marker(marker).starts_with("#v") => "declaration",
         Some(_) => "other",
     }
 }
@@ -1170,7 +1193,7 @@ pub fn marker_kind(marker: Option<&str>) -> &'static str {
 /// Testing the `#s` prefix alone would call `#sabc` a statement and then hand
 /// back no id for it, which is a shape no caller should have to handle.
 pub fn marker_stmt_id(marker: &str) -> Option<i64> {
-    let digits = marker.strip_prefix("#s")?;
+    let digits = bare_marker(marker).strip_prefix("#s")?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -1336,6 +1359,30 @@ pub struct WpRunResponse<'a> {
     pub host_load: crate::mcp::server::wpclass::HostLoad,
 }
 
+/// What this run's runtime-error obligations did and did not include for
+/// pointer formation.
+///
+/// Reported beside the result and never as an incomplete[] entry or inside the
+/// hashed config. Pointer formation is off by default so that container_of and
+/// similar idioms, and every existing clean proof and receipt digest, are
+/// unchanged; but "proved" then says nothing about a pointer formed outside its
+/// object and never dereferenced, so the absence has to be readable where the
+/// verdict is. A gap would turn every clean proof incomplete, and a config
+/// field would change every receipt digest, so it is a sibling field.
+pub fn rte_coverage(pointer_rte: bool) -> serde_json::Value {
+    if pointer_rte {
+        json!({"pointer_formation": {"enabled": true, "option": POINTER_RTE_OPTION}})
+    } else {
+        json!({"pointer_formation": {
+            "enabled": false,
+            "note": "Pointers formed but not dereferenced (for instance base + off before its \
+                     bound test) are not checked, so a proved verdict does not cover them. \
+                     Load with rte: true and rte_pointer: true to generate those obligations.",
+            "enable_with": {"rte": true, "rte_pointer": true},
+        }})
+    }
+}
+
 pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
     let WpRunResponse {
         tasks,
@@ -1357,10 +1404,13 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
     // two, and every sibling block here pairs requested with effective in one
     // type, which is what a reader diffing two runs' configs relies on.
     let requested_provers = requested_wp_provers(params).ok().flatten();
-    let env_provers = env_wp_provers().ok().flatten();
+    let recipe = params.is_recipe();
+    let env_provers = (!recipe).then(|| env_wp_provers().ok().flatten()).flatten();
+    let env_timeout = (!recipe).then(|| env_wp_u32("FRAMAC_TIMEOUT").ok().flatten()).flatten();
+    let env_parallel = (!recipe).then(|| env_wp_u32("FRAMAC_PAR").ok().flatten()).flatten();
     let provers = requested_provers.clone().or_else(|| env_provers.clone());
-    let timeout = params.timeout.or_else(|| env_wp_u32("FRAMAC_TIMEOUT").ok().flatten());
-    let par = params.par.or_else(|| env_wp_u32("FRAMAC_PAR").ok().flatten());
+    let timeout = params.timeout.or(env_timeout);
+    let par = params.par.or(env_parallel);
     let provers_known = provers.is_some();
     let mut frama_c_options = vec![
         "-wp".to_string(),
@@ -1393,8 +1443,7 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
         frama_c_options.push(steps.to_string());
     }
     if let Some(prop) = &params.prop {
-        frama_c_options.push("-wp-prop".to_string());
-        frama_c_options.push(prop.clone());
+        frama_c_options.push(format!("-wp-prop={prop}"));
     }
     let mut config = json!({
         "scope": scope,
@@ -1409,13 +1458,13 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
         },
         "timeout_seconds": {
             "requested": params.timeout,
-            "env_default": env_wp_u32("FRAMAC_TIMEOUT").ok().flatten(),
+            "env_default": env_timeout,
             "effective": timeout,
             "effective_known": timeout.is_some(),
         },
         "parallel": {
             "requested": params.par,
-            "env_default": env_wp_u32("FRAMAC_PAR").ok().flatten(),
+            "env_default": env_parallel,
             "effective": par,
             "effective_known": par.is_some(),
         },
@@ -1475,6 +1524,7 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
                 object.insert("measurement".to_string(), measurement.to_json());
             }
             object.insert("host_load".to_string(), host_load);
+            object.insert("rte_coverage".to_string(), rte_coverage(rte_enabled && pointer_rte));
             object.insert("wp_timeout_triage".to_string(), timeout_triage);
             object.insert("failure_kind".to_string(), json!(failure_kind));
             if let Some(report) = proofread_report {
@@ -1489,6 +1539,7 @@ pub fn wp_run_response(run: WpRunResponse<'_>) -> serde_json::Value {
                 "frama_c_options": frama_c_options,
                 "frama_c_protocol": frama_c_protocol,
                 "host_load": host_load,
+                "rte_coverage": rte_coverage(rte_enabled && pointer_rte),
                 "wp_timeout_triage": timeout_triage,
                 "failure_kind": failure_kind,
             });
@@ -1582,6 +1633,9 @@ pub fn effective_wp_timeout_from(
 }
 
 fn effective_wp_par(params: &RunWpParams) -> Result<Option<u32>, McpError> {
+    if params.is_recipe() {
+        return Ok(None);
+    }
     effective_wp_par_from(params, std::env::var("FRAMAC_PAR").ok().as_deref())
 }
 
@@ -1599,13 +1653,16 @@ pub fn effective_wp_par_from(
 
 /// Turn an AST.Decl marker into the PVDecl one WP wants: `#F26` becomes `#v26`.
 ///
+/// A 34 namespace is kept, since WP's tags carry it too: "code:#F26" becomes
+/// "code:#v26".
+///
 /// WP refuses the AST.Decl form outright, with `invalid marker ("#F26")`. A
 /// substring replace would also rewrite an `#F` appearing anywhere else in the
 /// string, so this only accepts the prefix and says so when it is not there.
 pub fn pvdecl_marker(declaration: &str) -> Result<String, McpError> {
-    declaration
-        .strip_prefix("#F")
-        .map(|vid| format!("#v{vid}"))
+    let (namespace, bare) = split_marker_namespace(declaration);
+    bare.strip_prefix("#F")
+        .map(|vid| format!("{namespace}#v{vid}"))
         .ok_or_else(|| {
             McpError::internal_error(
                 format!("expected an AST.Decl marker like #F26, got {declaration:?}"),
@@ -1627,6 +1684,10 @@ const WP_CACHE_MODES: [&str; 6] = ["None", "Update", "Replay", "Rebuild", "Offli
 /// performed here and now passes `None`, as `scripts/check-tutorial-corpus.sh`
 /// does.
 fn effective_wp_cache(params: &RunWpParams) -> Result<&'static str, McpError> {
+    if params.is_recipe() {
+        let mode = std::env::var("FRAMAC_WP_CACHE").unwrap_or_default();
+        return Ok(validate_wp_cache_mode(&mode).unwrap_or("Update"));
+    }
     validate_wp_cache_mode(params.cache.as_deref().unwrap_or("Update"))
 }
 
@@ -1689,6 +1750,9 @@ pub fn cpp_extra_args(options: &ProjectLoadOptions) -> Option<String> {
         unsigned_rte_skipped: _,
         pointer_rte_requested: _,
 
+        // A kernel option, emitted by project_cli_args.
+        inline_calls: _,
+
         // Last, after the caller's own force-includes, so a project header
         // that declares a builtin first is the declaration the model attaches
         // to rather than the other way round.
@@ -1723,11 +1787,19 @@ pub fn cpp_extra_args(options: &ProjectLoadOptions) -> Option<String> {
 /// Taken out of the lookup so a caller already holding the state guard can
 /// build the same message without dropping it, which is what the registration
 /// path has to do to stay atomic.
-pub fn unknown_verify_profile(
-    name: &str,
-    registered: &std::collections::BTreeMap<String, crate::state::VerificationProfile>,
-) -> McpError {
-    let known: Vec<&str> = registered.keys().map(String::as_str).collect();
+pub fn unknown_verify_profile(name: &str, state: &crate::state::SessionState) -> McpError {
+    // A recipe name is registered, just not usable here: answering "no profile
+    // named" would send the caller to re-register something that exists.
+    if state.recipe_profiles.contains_key(name) {
+        return McpError::invalid_params(
+            format!(
+                "\"{name}\" is a recipe profile, which run_wp runs by name with run; \
+                 verify_profile takes only settings profiles"
+            ),
+            None,
+        );
+    }
+    let known: Vec<&str> = state.verification_profiles.keys().map(String::as_str).collect();
     McpError::invalid_params(
         format!(
             "no verify_profile named \"{name}\". Registered: {}. Register them through \
@@ -1757,7 +1829,7 @@ impl FramaCMcpServer {
         if let Some(profile) = state.verification_profiles.get(name) {
             return Ok(profile.clone());
         }
-        Err(unknown_verify_profile(name, &state.verification_profiles))
+        Err(unknown_verify_profile(name, &state))
     }
 }
 
@@ -1862,6 +1934,61 @@ pub const POINTER_RTE_OPTION: &str = "-warn-invalid-pointer";
 /// what "rte" claims.
 pub const RTE_INDEPENDENT_OF_EVA: &str = "-rte-no-use-eva-results";
 
+/// The argv fragment that keeps RTE goals independent of Eva, from the banner
+/// printed by `frama-c -version`.
+///
+/// Frama-C 32.1 has no such option: it rejects `-rte-no-use-eva-results` as
+/// unknown and aborts the launch. It also has nothing to opt out of, since a
+/// run on 32.1 with `-eva -wp -wp-rte` still generates the same obligations
+/// (the rte-after-eva fixture). The omission is therefore keyed on the exact
+/// known case: a banner that parses to 32.1. A newer release, an
+/// unparseable banner and a failed probe all keep the flag, so uncertainty
+/// fails closed, toward independence from Eva, and a launch that then aborts
+/// says so by naming the option. The version parser is the one the self-check
+/// uses, so there is no second notion of what a banner says. A help-text probe
+/// was rejected: it would be a second capability heuristic, and absence of a
+/// string in help output cannot tell "no such option" from "help changed".
+pub fn rte_independence_for_banner(banner: Option<&str>) -> Vec<String> {
+    let before_switch = banner
+        .and_then(selfcheck::frama_c_version)
+        .is_some_and(|version| version == (32, 1));
+    if before_switch {
+        Vec::new()
+    } else {
+        vec![RTE_INDEPENDENT_OF_EVA.to_string()]
+    }
+}
+
+/// Runs `frama-c -version` once under a bound and decides the fragment.
+///
+/// Err when the probe could not produce a banner, so the caller can keep the
+/// flag without caching a transient failure.
+pub async fn probe_rte_independence(frama_c_path: &str) -> Result<Vec<String>, String> {
+    probe_rte_independence_within(frama_c_path, TOOL_PROBE_BUDGET).await
+}
+
+/// probe_rte_independence under a caller's bound, so a test can exercise the
+/// timeout without waiting out the real one.
+pub async fn probe_rte_independence_within(
+    frama_c_path: &str,
+    budget: Duration,
+) -> Result<Vec<String>, String> {
+    let mut cmd = tokio::process::Command::new(frama_c_path);
+    cmd.arg("-version");
+    let output = crate::mcp::proc::output_in_own_group("version probe", cmd, budget)
+        .await
+        .map_err(|_| "timed out".to_string())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("exited with {}", output.status));
+    }
+    let banner = String::from_utf8_lossy(&output.stdout);
+    if selfcheck::frama_c_version(&banner).is_none() {
+        return Err(format!("unrecognised banner {:?}", banner.trim()));
+    }
+    Ok(rte_independence_for_banner(Some(&banner)))
+}
+
 /// The argv for the long-lived main Frama-C process.
 ///
 /// A free function so a test can assert it. It is the only place kernel "-rte"
@@ -1885,6 +2012,7 @@ pub fn main_frama_c_args(
     files: &[String],
     options: &ProjectLoadOptions,
     socket_path: &Path,
+    rte_independence: &[String],
 ) -> Vec<String> {
     let mut command_line = vec![frama_c_path.to_string()];
     command_line.extend(project_cli_args(options));
@@ -1894,7 +2022,9 @@ pub fn main_frama_c_args(
         "ast_utils_plugin".to_string(),
         "-server-socket".to_string(),
         socket_path.display().to_string(),
-        RTE_INDEPENDENT_OF_EVA.to_string(),
+    ]);
+    command_line.extend(rte_independence.iter().cloned());
+    command_line.extend([
         "-wp-prover".to_string(),
         default_wp_provers().to_string(),
         "-wp-model".to_string(),
@@ -1931,6 +2061,10 @@ pub fn project_cli_args(options: &ProjectLoadOptions) -> Vec<String> {
 
         // A force-include, so it travels in cpp_extra_args with the others.
         builtin_models: _,
+
+        // A kernel option, emitted below. The printed-AST probes never see it
+        // because printed_source_options clears it before they build a line.
+        inline_calls,
     } = options;
 
     let mut args = Vec::new();
@@ -1944,6 +2078,10 @@ pub fn project_cli_args(options: &ProjectLoadOptions) -> Vec<String> {
     if let Some(compilation_database) = compilation_database {
         args.push("-compilation-db".to_string());
         args.push(compilation_database.clone());
+    }
+    if !inline_calls.is_empty() {
+        args.push("-inline-calls".to_string());
+        args.push(inline_calls.join(","));
     }
     args
 }
@@ -2619,6 +2757,19 @@ pub struct ProjectLoadOptions {
     /// does. Serialized only when set, like the two RTE switches above.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub builtin_models: Option<String>,
+
+    /// Functions the kernel inlines at their call sites before any analysis
+    /// (-inline-calls), in the order given.
+    ///
+    /// Part of the load identity: an inlined callee is not a separate proof
+    /// subject, so two loads differing only here prove different programs.
+    /// Reaches the main spawn and the isolated command lines over files on
+    /// disk, but never a printed-AST probe, whose source no longer contains
+    /// the inlined function and would abort on the missing name. Serialized
+    /// only when non-empty, last, so every receipt made without it keeps the
+    /// digest it had.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inline_calls: Vec<String>,
 }
 
 impl ProjectLoadOptions {
@@ -2697,6 +2848,9 @@ impl ProjectLoadOptions {
 
             // Bytes this server ships, named by their digest in the identity.
             builtin_models: _,
+
+            // Function names, not bytes.
+            inline_calls: _,
         } = self;
         !force_includes.is_empty() || compilation_database.is_some()
     }
@@ -2860,6 +3014,8 @@ pub struct FramaCMcpServer {
     parse_probe_slots: Arc<tokio::sync::Semaphore>,
     /// Path to frama-c binary (for spawning sandbox instances + main)
     frama_c_path: String,
+    /// The Eva-independence flags for frama_c_path, probed on first launch.
+    rte_independence: Arc<tokio::sync::OnceCell<Vec<String>>>,
     /// The directory holding the AST printed for the most recent run_e_acsl
     /// with use_current_ast.
     ///
@@ -3226,7 +3382,7 @@ async fn start_wp_proofs(
         // generates every goal of the function. run_wp passes property markers
         // when prop narrowed the run, and has already printed the enclosing
         // declarations, which is what registers the markers in the tag table.
-        let marker = if decl_marker.starts_with("#p") {
+        let marker = if bare_marker(decl_marker).starts_with("#p") {
             decl_marker.clone()
         } else {
             client
@@ -3484,6 +3640,24 @@ impl FramaCMcpServer {
             )
             .await?,
         );
+        let mut reported = json!({
+            "failure_kind": response["failure_kind"].clone(),
+            "wp_timeout_triage": response["wp_timeout_triage"].clone(),
+        });
+        if let Some(gap) = response.get("rte_diagnostic_gap") {
+            reported["rte_diagnostic_gap"] = gap.clone();
+        }
+        if response["property_selection_incomplete"] == true {
+            reported["property_selection_incomplete"] = json!(true);
+        }
+
+        // Only a recipe run has one, so every other receipt keeps its digest.
+        if let Some(recipe) = response.get("recipe") {
+            reported["recipe"] = recipe.clone();
+        }
+        if let Some(counts) = response.get("recipe_cfg_counts") {
+            reported["recipe_cfg_counts"] = counts.clone();
+        }
         response["proof_receipt"] = self
             .proof_receipt(Some(client), ProofReceiptRequest {
                 tool: "run_wp",
@@ -3493,10 +3667,7 @@ impl FramaCMcpServer {
                 goals: wp_goals,
                 stable_scope: report_function,
                 goals_status_source: "wp_fetch_goals",
-                reported: json!({
-                    "failure_kind": response["failure_kind"].clone(),
-                    "wp_timeout_triage": response["wp_timeout_triage"].clone(),
-                }),
+                reported,
                 properties: &receipt_properties,
                 ast_source,
                 ast_digest: None,
@@ -3522,6 +3693,64 @@ impl FramaCMcpServer {
         Ok(())
     }
 
+    /// Prove a sandbox's targets and read back the goals the run is entitled
+    /// to report.
+    ///
+    /// The selection is the one the main path makes, so a prop narrows what is
+    /// proved here too: handing startProofs the declarations asks for every
+    /// goal of the function, whatever the filter says. The sandbox's goal table
+    /// is cumulative as well, so the goals are trimmed to the targets, or a
+    /// second run on another function would report the first one's.
+    async fn prove_sandbox_selection(
+        &self,
+        client: &FramaCClient,
+        params: &RunWpParams,
+        target_names: &[String],
+        decl_markers: &[String],
+        defined: &[String],
+    ) -> Result<(Vec<serde_json::Value>, serde_json::Value, Vec<serde_json::Value>), McpError> {
+        let prop_selection = match params.prop.as_deref() {
+            Some(prop) => {
+                let infos = target_names
+                    .iter()
+                    .zip(decl_markers)
+                    .map(|(name, declaration)| crate::state::FunctionInfo {
+                        name: name.clone(),
+                        marker: String::new(),
+                        declaration: declaration.clone(),
+                        signature: String::new(),
+                        file: String::new(),
+                        line: 0,
+                        defined: defined.contains(name),
+                    })
+                    .collect::<Vec<_>>();
+                let selected = self.select_prop_markers(client, &infos, prop).await?;
+                Some((infos, selected))
+            }
+            None => None,
+        };
+        let markers = prop_selection
+            .as_ref()
+            .map_or(decl_markers, |(_, selected)| selected.as_slice());
+        let protocol_diagnostics = start_wp_proofs(client, Some(markers)).await?;
+        let mut progress = analysis::WpProofProgress::drain(client, params, protocol_diagnostics, None).await?;
+        let mut wp_goals = crate::mcp::server::analysis::fetch_wp_goals(client).await?;
+        let mut settled = None;
+        if let (Some(prop), Some((infos, selected))) = (params.prop.as_deref(), prop_selection) {
+            let (selection, goals) = self
+                .settle_prop_selection(client, &infos, prop, selected, wp_goals, &mut progress)
+                .await?;
+            wp_goals = goals;
+            settled = Some(selection);
+        }
+        crate::mcp::server::analysis::GoalScope {
+            functions: Some(target_names),
+            properties: settled.as_deref(),
+        }
+        .trim(&mut wp_goals);
+        Ok((progress.diagnostics, progress.tasks, wp_goals))
+    }
+
     /// Push run_wp's prover, timeout, and memory-model settings onto one
     /// Frama-C instance. The model goes through ast-utils because the built-in
     /// server has no setter for it.
@@ -3541,14 +3770,15 @@ impl FramaCMcpServer {
                 .map_err(McpError::from)?;
         }
 
-        // Set every run, not only when the caller named a mode. Frama-C
-        // settings are process state on a long-lived session, so setting this
-        // conditionally would leave one `cache: "None"` call governing every
-        // later run that omitted the parameter.
-        client
-            .set("plugins.wp.setCacheMode", json!(effective_wp_cache(params)?))
-            .await
-            .map_err(McpError::from)?;
+        // Reset the mode on a long-lived session so one caller's cache
+        // selection cannot govern the next call. A recipe starts in a fresh
+        // process and inherits WP's cache policy.
+        if !params.is_recipe() {
+            client
+                .set("plugins.wp.setCacheMode", json!(effective_wp_cache(params)?))
+                .await
+                .map_err(McpError::from)?;
+        }
 
         let model = params.model.as_deref().unwrap_or(default_wp_model());
         self.validate_wp_model(model).await?;
@@ -3574,18 +3804,43 @@ impl FramaCMcpServer {
         Ok(())
     }
 
+    /// The flags that keep RTE goals independent of Eva on this server's
+    /// Frama-C, probed lazily once and shared by the main and sandbox launches.
+    ///
+    /// A failed probe is not cached: the flag is kept for this launch, with a
+    /// warning, and the next launch probes again.
+    pub(crate) async fn rte_independence_args(&self) -> Vec<String> {
+        let probed = self
+            .rte_independence
+            .get_or_try_init(|| probe_rte_independence(&self.frama_c_path))
+            .await;
+        match probed {
+            Ok(args) => args.clone(),
+            Err(reason) => {
+                tracing::warn!(
+                    frama_c = %self.frama_c_path,
+                    %reason,
+                    "frama-c -version probe failed; keeping {RTE_INDEPENDENT_OF_EVA}. \
+                     If the launch fails on an unknown option, the probe is why"
+                );
+                rte_independence_for_banner(None)
+            }
+        }
+    }
+
     fn sandbox_frama_c_command_line(
         &self,
         sandbox_file: &Path,
         socket: &Path,
         rte: crate::state::SandboxRte,
+        rte_independence: &[String],
     ) -> Vec<String> {
         let mut line = vec![
             self.frama_c_path.clone(),
             sandbox_file.display().to_string(),
             "-rte".to_string(),
-            RTE_INDEPENDENT_OF_EVA.to_string(),
         ];
+        line.extend(rte_independence.iter().cloned());
         if rte.unsigned {
             line.extend(UNSIGNED_RTE_OPTIONS.iter().map(|option| option.to_string()));
         }
@@ -3618,8 +3873,9 @@ impl FramaCMcpServer {
         files: &[String],
         project_options: &ProjectLoadOptions,
         socket_path: &Path,
+        rte_independence: &[String],
     ) -> Vec<String> {
-        main_frama_c_args(&self.frama_c_path, files, project_options, socket_path)
+        main_frama_c_args(&self.frama_c_path, files, project_options, socket_path, rte_independence)
     }
 
     /// Starts without a Frama-C process: `client` and `main_frama_c_state`
@@ -3658,6 +3914,7 @@ impl FramaCMcpServer {
                     .unwrap_or(2),
             )),
             frama_c_path,
+            rte_independence: Arc::new(tokio::sync::OnceCell::new()),
             current_ast_dir: Arc::new(AsyncMutex::new(None)),
             current_check_source_dir: Arc::new(AsyncMutex::new(None)),
             main_frama_c_state: Arc::new(AsyncMutex::new(None)),
@@ -3799,6 +4056,7 @@ impl FramaCMcpServer {
             }
         }
         let requested_provers = effective_wp_provers(params)?;
+        refuse_memory_model_check_off_the_isolated_route(params)?;
 
         // The plural `provers` argument is what selects the isolated CLI retry
         // path; a singular `prover` and the environment defaults configure the
@@ -3820,9 +4078,17 @@ impl FramaCMcpServer {
                     // checks. The isolated retry has no loaded project to
                     // inherit that setting from, so describe the sandbox's
                     // actual mode explicitly.
-                    project_options: ProjectLoadOptions {
-                        rte: true,
-                        ..ProjectLoadOptions::default()
+                    // The sandbox's recorded unsigned and pointer switches
+                    // travel too, or the retry proves under different guards
+                    // than the sandbox process.
+                    project_options: {
+                        let rte = metadata.rte;
+                        ProjectLoadOptions {
+                            rte: true,
+                            unsigned_rte_skipped: !rte.unsigned,
+                            pointer_rte_requested: rte.pointer,
+                            ..ProjectLoadOptions::default()
+                        }
                     },
                     rte_enabled: true,
                     functions: target_names,
@@ -3920,11 +4186,11 @@ impl FramaCMcpServer {
         // Read before any proof is scheduled: after the drain the average is
         // largely this run's own provers. See host_load_per_cpu.
         let host_load = crate::mcp::server::wpclass::host_load();
-        let protocol_diagnostics = start_wp_proofs(&client, Some(&decl_markers)).await?;
 
-        let tasks = drain_wp_tasks(&client, WP_DRAIN_BUDGET).await?;
+        let (protocol_diagnostics, tasks, wp_goals) = self
+            .prove_sandbox_selection(&client, params, &target_names, &decl_markers, &probe_functions)
+            .await?;
         let report_function = (names.len() == 1).then(|| target_names[0].as_str());
-        let wp_goals = crate::mcp::server::analysis::fetch_wp_goals(&client).await?;
         let proofread_report = proofread_report_from_wp_goals(&wp_goals, report_function);
         let (source_files, sandbox_rte) = {
             let sandboxes = self.sandboxes.read().await;
@@ -4109,7 +4375,7 @@ impl FramaCMcpServer {
         &self,
         sandbox_file: &Path,
         socket: &Path,
-        rte: crate::state::SandboxRte,
+        command_line: &[String],
         state: Arc<RwLock<SessionState>>,
     ) -> Result<(tokio::process::Child, FramaCClient), McpError> {
         use std::process::Stdio;
@@ -4128,8 +4394,6 @@ impl FramaCMcpServer {
         let stderr_log = std::fs::File::create(&stderr_log_path).map_err(|e| {
             McpError::internal_error(format!("failed to create sandbox stderr log: {}", e), None)
         })?;
-
-        let command_line = self.sandbox_frama_c_command_line(sandbox_file, socket, rte);
 
         // Inside the sandbox's own directory, so it goes when the sandbox does
         // and adds no second thing to clean up. That directory already lives
@@ -4380,8 +4644,13 @@ impl FramaCMcpServer {
         // parse, and that reload reuses a record for an AST nobody built.
         let ast_parse_source_digest = identity.0.clone();
 
-        let command_line =
-            self.main_frama_c_command_line(&new_files, &new_project_options, &socket_path);
+        let rte_independence = self.rte_independence_args().await;
+        let command_line = self.main_frama_c_command_line(
+            &new_files,
+            &new_project_options,
+            &socket_path,
+            &rte_independence,
+        );
         let tmp_dir = frama_c_tmp_dir().map_err(|error| {
             McpError::internal_error(format!("create a TMPDIR for frama-c: {error}"), None)
         })?;
@@ -4681,7 +4950,7 @@ pub fn semantic_suggestions_for_vc(
     if statuses.iter().any(|status| status == "unknown") {
         suggestions.push(json!({
             "kind": "unknown_missing_hypothesis",
-            "message": "A prover returned Unknown: it gave up without deciding, which usually means a fact the goal needs is not among its hypotheses rather than that it needs more time. Compare the hypotheses with the conclusion and strengthen the requires, loop invariant or callee ensures that should supply the missing fact.",
+            "message": "A prover returned Unknown: it gave up without deciding. That is not a timeout and not a solver failure, and the status alone does not say why. Compare the hypotheses with the conclusion: a fact the goal needs but the hypotheses lack is a hypothesis to investigate (add it as a requires, loop invariant or callee ensures and re-prove), not a diagnosis the status has established.",
             "next_tool": "get_wp_goals",
         }));
     }
@@ -5115,6 +5384,10 @@ pub fn frama_c_version_limitations(frama_c: &serde_json::Value) -> Vec<String> {
     lines
 }
 
+#[path = "recipe.rs"]
+pub mod recipe;
+#[path = "recipe_run.rs"]
+pub mod recipe_run;
 #[path = "contracts.rs"]
 pub mod contracts;
 use contracts::{result_unconstrained_findings, unconstrained_assigns_findings};
@@ -5135,7 +5408,8 @@ pub mod eacsl;
 pub mod wpcli;
 use wpcli::{
     run_why3_dump, run_wp_counter_examples, run_wp_memory_model_probe, run_wp_print,
-    run_wp_smoke_probe, IsolatedWpRetry, SmokeProbeRequest,
+    run_wp_smoke_probe, refuse_memory_model_check_off_the_isolated_route, IsolatedWpRetry,
+    SmokeProbeRequest,
 };
 use eacsl::run_e_acsl_counterexample;
 

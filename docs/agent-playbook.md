@@ -171,6 +171,19 @@ Stopping condition: `get_wp_goals {want: ["alarms"]}` has no relevant invalid/un
 
 Common failure branch: if dry-run reports failures, fix the proposed ACSL before injection. If WP remains non-valid, call `get_wp_goals {want: ["vc"], function}` and revise the annotation rather than reloading the project.
 
+Each non-proved VC in that reply carries a `triage` block beside `sequent`,
+`raw_vc_text`, `related_acsl_clause` and `source_location`. It names the failing
+clause (`kind`, ACSL `name` or null, `line`), repeats the goal's own normalized
+`status` unchanged, and gives a static `next` token. A clause without an ACSL
+name carries `locate` (`kind_and_line`, or `kind_and_goal_text` with no line):
+match it that way, not by name. `next` is `read_sequent`, or
+`read_wp_print_or_annotation` when `sequent_available` is false; it is never a
+tool call, so it cannot drop the `prop` scope of the request that produced it.
+Read the status as WP gave it: `unknown` is not a timeout and not a solver
+failure, and no status says what is wrong with the annotation. A fact the
+sequent seems to lack is a hypothesis to test by adding it and re-proving,
+never a diagnosis drawn from the solver status.
+
 After an edit, `get_wp_goals {function, since: "<proof_receipt.sha256>"}`
 answers what changed rather than what exists: `newly_proved`,
 `newly_unproved`, `status_changed`, `appeared`, `disappeared`,
@@ -490,6 +503,15 @@ project, and store that receipt. The same applies to a receipt that does not
 record which functions WP ran over, or that records some other function: it is
 not evidence about the one it is filed under.
 
+When the project registers a recipe profile, run a native command of it with
+`run_wp {verify_profile, run}` and read the `recipe` block, not only the goals:
+`evidence` says whether the run counts for that command, `unreproduced_options`
+lists what this server could not apply and no recorded measurement excuses
+(such a run is exploratory), and `verdict.failures` names a failed gate by
+code. Options excused as inert omissions are listed apart and keep the
+evidence; a deviation from the native vector does not. A recipe run is never stored as
+a conclusion yet.
+
 `store_function_conclusion {verify_profile}` is what carries the target into
 the stored verdict, along with the `reproduce` command. Without it a conclusion
 records what was proved and not what it settles. It is refused on the same
@@ -803,6 +825,10 @@ re-measured here on Frama-C 33:
 - **Union field access.** WP warns "Accessing union fields with
   Typed model might be unsound." and proves anyway: measured here, 5 of 5 with
   the warning printed three times. Use a tagged struct in the core.
+- **Bit-fields.** Frama-C 34.0 beta warns "Accessing bitfields with Typed model
+  might be unsound." and still proves 4 of 4 goals. Recorded runs on
+  32.1 and 33.0 also prove 4 of 4 goals and emit no bit-field diagnostic.
+  Treat bit-field arithmetic as unchecked on those two versions.
 - **Byte punning**, a `(char *)` over an `int *`. It times out under `Typed`,
   `Typed+cast`, `Typed+nocast` and `Bytes` alike, and the cast degrades
   `assigns` to everything.
@@ -810,6 +836,12 @@ re-measured here on Frama-C 33:
   for this measurement, WP did not model this allocation path. The core takes
   a caller-supplied buffer and its length; projects using WP's dynamic-allocation
   model should validate their configured allocator contracts separately.
+  `check` reports this as `WP_ALLOCATION_UNMODELED`: from WP's "Allocation,
+  initialization and danglingness not yet implemented" warning (`\fresh`,
+  `\freeable`, `\allocable`), from 34.0 beta's "Unsupported allocates/frees
+  clause", and, because 33.0 drops an explicit `allocates` or `frees` clause
+  with no warning at all, from the property table (`evidence:
+  "property_table"`).
 - **`container_of`.** The round trip through the cast times out. Hand the core
   the typed pointer and keep the one cast in the shell.
 

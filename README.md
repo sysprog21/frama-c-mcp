@@ -69,8 +69,8 @@ at it. The plugin and Frama-C must be installed in the same opam switch.
 
 ### Prerequisites
 
-- Frama-C 32.1 or newer (CI exercises 33.0)
-- OCaml 4.14.2, opam, and dune >= 3.0
+- Frama-C 33.0 or 34.0~beta for the CI-tested socket workflows. Frama-C 32.1 is the plug-in build floor.
+- OCaml 4.14.2 for 33.0 or OCaml 5.3.0 for the Selenium beta CI lane, plus opam and dune
 - Rust 2021 toolchain
 - WP provers: Alt-Ergo, with Z3 and CVC5 optional
 
@@ -414,7 +414,23 @@ checks that every pointer formed points into an object or one past it
 obligations for it to add to, so it does nothing.
 Without it, `base + off` computed before a NULL test proves. It is off by
 default because idioms such as `container_of` form such pointers on purpose. A
-receipt made under it names the setting in its load identity.
+receipt made under it names the setting in its load identity; an explicit
+`rte_pointer: false` is the unset load, with the same identity and digest.
+
+Because the default leaves pointer formation unchecked, `check` and `run_wp`
+(sandbox runs included) report it in a top-level `rte_coverage` object:
+`pointer_formation.enabled` is `false`, with a note and the settings that enable
+it, unless the load has both `rte` and `rte_pointer`. It is deliberately not an
+`incomplete[]` entry and not part of the hashed WP config, so enabling nothing
+changes no verdict and no receipt digest. A pointer formed and never dereferenced
+is covered only when it is on. It was measured not to be on by default: the
+`pointer_value` goals it adds go open on `base + off` formed before its bound
+test, in `tests/fixtures/pointer-formation.c` and `pointer-formed-unread.c`, both
+of which prove completely without it. Its goals are classified `rte_pointer`.
+Reserve the nested assertion label `rte: pointer_value:` for Frama-C. WP
+exports that user label with the same name and goal ID shape as a generated guard.
+If every isolated WP attempt fails, `pointer_formation.enabled` is `null` and
+`pointer_formation.requested` records the pointer setting.
 
 `builtin_models` is optional, and false when unset: set it to `true`, on the
 profile or on `reload_project` and `check`, to force-include this server's
@@ -479,6 +495,30 @@ and over what: `model`, non-empty `provers`, `timeout_seconds`, `rte` and
 `nostdinc`; an incomplete profile may be registered for loading, but cannot
 label a proof result. Sandboxes are likewise excluded:
 their generated source is not the registered build target.
+
+A target can instead be registered as a recipe: the exact Frama-C argument
+vectors its own gate runs. A profile body with a `runs` key is a recipe, with
+`root`, `runs` and optional `build_gates`; each run has a `name`, an `argv`
+(expanded, relative to `root`), an optional `expect` (`min_goals` for proof
+runs and `unreachable` for smoke runs), `deviations` (the only place a recipe says this
+server will run something other than the vector) and `inert_omissions` (tokens
+this server cannot apply, each with a `measured` text saying what was compared).
+`run_wp {verify_profile: "sched-pop", run: "pop"}` runs one of them in a fresh
+Frama-C process loaded from the vector's own options. The vector must enable
+WP. Repeated `-wp-prover` arguments accumulate, and an omitted prover list
+lets Frama-C select its native default, recorded as `prover: "native"` under
+`defaults_applied`. The proof parameters are refused
+beside `run`, since the vector already states each. The result carries a
+`recipe` block: every token of the vector as applied, unreproduced,
+unsupported or inert; what was observed; and a verdict that keeps `reproduced`
+(the vector was applied as written) apart from `gate` (the native predicate
+held). `evidence` is true only when the run executed, was reproduced apart from
+listed inert omissions, and the gate held. Its identity is hashed into the
+receipt. `check` refuses a recipe name, and so does a settings-profile call.
+A smoke run must complete successfully. It probes the session's printed AST and counts failed smoke
+goals, which can differ from the gate's count of warning lines when two goals
+share a source position; the result then reports `RECIPE_UNREACHABLE_MISMATCH`
+with both numbers.
 
 The load settings behave the same way by a different route. `reload_project`
 lets an explicit `machdep` or include path override the profile, and a later
@@ -671,6 +711,7 @@ payload contract and the change rule. The full set:
 | `EVA_NOT_RUN` | EVA did not complete, so `eva_alarms` proves nothing |
 | `WP_NOT_RUN` | WP did not complete, so `wp_goals` proves nothing |
 | `WP_STILL_RUNNING` | WP was working when its goals were read, so a goal may be missing entirely |
+| `WP_ISOLATED_GOALS_UNAVAILABLE` | At least one isolated WP attempt completed. `wp.wp_attempts` reports aggregate counts when available. Per-goal results and dependencies remain unaudited |
 | `ALARM_NOT_VALID` | EVA left a generated runtime-error alarm undischarged |
 | `GOAL_NOT_VALID` | WP has a non-valid goal |
 | `PROVER_TIMEOUT` | A prover timed out on a goal |
@@ -696,7 +737,11 @@ payload contract and the change rule. The full set:
 | `AST_UNCLASSIFIED_WARNING` | Frama-C emitted parse warnings in categories this server has not classified, so their effect on the analyzed program is unknown |
 | `WP_VERIFICATION_SKIPPED` | WP refused a function outright, a non-natural loop or a recursive entry point, and generated no goal for its contract |
 | `WP_ANNOTATION_SKIPPED` | WP discarded an annotation it does not support, a statement contract or a statement-level invariant, while the goals around it still report valid |
-| `WP_UNSOUND_ENCODING` | WP warned that its encoding can prove false properties here: union access across members, or a logic function interpreted as reading nothing |
+| `RTE_GUARANTEED` | Frama-C settled a generated runtime-error assertion as false if reached before WP scheduled its goals |
+| `RTE_DIAGNOSTICS_UNAVAILABLE` | The proof run could not read the runtime-error diagnostics for its selected scope |
+| `WP_UNSOUND_ENCODING` | WP warned that its encoding can prove false properties here: union access across members, a bit-field access (Frama-C 34 only, which is the first to warn), or a logic function interpreted as reading nothing |
+| `WP_ALLOCATION_UNMODELED` | WP does not model allocation for this program: it printed that allocation, initialization and danglingness are not implemented (`\fresh`, `\freeable`, `\allocable`), or that an `allocates`/`frees` clause is unsupported, or, on versions that drop an explicit clause silently, the property table holds one WP made no goal for (`evidence: "property_table"`) |
+| `WP_ALLOCATION_EVIDENCE_UNAVAILABLE` | The property table or the scoped call targets were unavailable for auditing allocation clauses |
 | `GENERATED_CALLEE_SPEC` | A callee with neither code nor specification got a contract the kernel invented, which every caller's proof rests on |
 | `WP_WEAKENED_MODEL` | The run's memory model used a selector that departs from C semantics: `+cast` (unsafe pointer casts), `+nat` (unbounded integers) or `+real` (exact reals) |
 | `SMOKE_TEST_FAILED` | Smoke tests were requested and WP proved a smoke goal, so something in scope is unreachable or contradictory and the goals around it prove for the wrong reason |

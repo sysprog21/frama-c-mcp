@@ -126,10 +126,11 @@ Core reasons for choosing A:
 - Transmission: Unix Socket, custom framing (`S`+3 hex / `L`+7 hex length prefix)
 - `SET`/`EXEC` queued asynchronous - POLL is required to get the intermediate SIGNAL and the final result
 
-The supported range is Frama-C 32.1 through 33.0: 32.1 is the oldest the
-ast-utils plugin compiles against, and 33.0 is what CI measures proof counts
-under. Kernel APIs moved between the two. `ast-utils/src/ast_utils_compat.ml` wraps
-every difference a function can absorb (locations, `Cil.mkBinOp`), and
+CI exercises the socket workflow and proof fixtures on Frama-C 33.0 and
+34.0~beta. It also builds ast-utils against Frama-C 32.1, the plug-in floor.
+The [qualification report](test-reports/frama-c-34-beta.md) tracks the
+remaining Germanium socket API gaps. Kernel APIs vary across these releases. `ast-utils/src/ast_utils_compat.ml` wraps
+function-level API differences such as locations, `Cil.mkBinOp` and C type accessors, and
 `ast-utils/src/ast_utils_export.ml` carries the two that a wrapper cannot, the
 integer and float kind match arms, where a constructor exists on only one
 version. A dune rule
@@ -139,10 +140,12 @@ arm. The indirection is the point: an action whose inputs dune cannot see gets
 replayed from cache, so a lookup inside the script would pin the arm to
 whichever switch built the tree first.
 
-The framing and command set above are unchanged between Frama-C 31.0 and 33.0.
-Request names are not: 33.0 rejects the `plugins.eva.general.*` group that 31.0
-used, and drops `plugins.wp.setProvers`. The client tries the 33.0 name first
-and falls back where a fallback exists. `frama-c -server-doc <dir>` regenerates
+The framing and command set above are unchanged through Selenium beta.
+Arsenic moved requests out of `plugins.eva.general.*` and removed
+`plugins.wp.setProvers`. Selenium prefixes AST handles with `code:` and
+renames the Eva partition-history getter. The client passes native handles
+back to their server and falls back to a renamed getter when the primary
+request is absent. `frama-c -server-doc <dir>` regenerates
 the full request list from the installed Frama-C, which is the only version of
 it worth trusting; `self_check` probes the subset this server depends on, and
 `UNPROBED_REQUESTS` in `src/mcp/selfcheck.rs` names the ones it deliberately
@@ -203,7 +206,7 @@ own payloads.
 | `eva` | object or null | EVA run result; null when the reload failed or `want` excluded it |
 | `eva_alarms` | array, object, or null | Object when summarized, array when `detail` is `full`, null when EVA did not run |
 | `wp` | object or null | WP run result; null when the reload failed or `want` excluded it |
-| `wp_goals` | array, object, or null | Object when summarized, array when `detail` is `full`, null when WP did not run |
+| `wp_goals` | array, object, or null | Object when summarized, array when `detail` is `full`, null when WP was skipped or used isolated batch attempts. Isolated attempts report their aggregate counts under `wp.wp_attempts` |
 | `wp_backend_diagnosis` | object or null | Non-null when the message stream shows a Why3 abort, so a `FAILED` goal is a crashed prover and not a verdict. Non-null does not imply `incomplete` |
 | `memory_model_probe` | object | What WP assumed about the memory model, read off the run's own probe. Always present, always carries `ran` and `hypotheses`; `ran: false` carries a `reason` instead of claiming an empty list. "Nothing was assumed" and "nobody looked" are different answers and this is the field that separates them |
 | `contract_mutant_probe` | object or null | Null unless `mutants: true`, and null when the reload failed, since there was no program to mutate. Otherwise `{ran, reason, mutants}`, each mutant `{mutant, body, verdict}` with verdict `decorative`, `killed` or `not_applicable`; a mutant the splice refused also carries a `reason` |
@@ -283,3 +286,20 @@ failed. `distinct_asts` counts the same pairs.
 | `frama-c-mcp.check-variants.v1` | 2026-08-24 | First frozen. Does not change `frama-c-mcp.check.v2`, which is still what a call without `variants` returns |
 | `frama-c-mcp.check.v2` | 2026-08-12 | `want` selects the analyses, so `eva`, `eva_alarms`, `wp` and `wp_goals` are null for a second reason and two codes tell it from a failure. `run_eva` folded in and removed |
 | `frama-c-mcp.check.v1` | 2026-08-12 | First frozen. Thirteen `incomplete[]` codes. `detail` added to the reload-failure payload so both paths carry one field set |
+
+### Isolated memory-model obligations
+
+Set `check_memory_model: true` and plural `provers` on `run_wp` to pass
+`-wp-check-memory-model` to an isolated attempt. The option requires the
+batch path and a complete property selection, so the socket and `prop`
+are both refused.
+
+`wp_attempts[].memory_model_check` matches report properties to the exact
+callee and generated behavior named in the attempt's warning. Results
+include WP's verdict, up to 16 samples, and counts of proved, unproved,
+and unattributed goals. The receipt binds the flag and attempt evidence.
+A failed process or unreadable report leaves `complete: false`.
+
+A proved call-site goal applies to that call in the selected scope.
+Callee entry conditions and calls outside the selected scope still rely
+on the hypotheses reported in `memory_model_probe`.

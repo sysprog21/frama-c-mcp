@@ -100,7 +100,7 @@ let ident_names_to_json tbl : Yojson.Basic.t =
 let mk_kind tag fields : Yojson.Basic.t =
   `Assoc (("tag", `String tag) :: fields)
 
-let loc_to_json (loc : Cil_types.location) : Yojson.Basic.t =
+let loc_to_json (loc : Ast_utils_compat.loc) : Yojson.Basic.t =
   `Assoc [
     ("file", `String (Ast_utils_compat.loc_file loc));
     ("line", `Int (Ast_utils_compat.loc_line loc));
@@ -350,7 +350,7 @@ and lval_to_expr_json tbl ((host, offset) : lval) : Yojson.Basic.t =
                           ("ty", cil_type_to_json tbl vi.vtype)],
       vi.vtype
     | Mem e ->
-      let pointee_ty = Ast_types.direct_pointed_type (Cil.typeOf e) in
+      let pointee_ty = Ast_utils_compat.ty_direct_pointed (Cil.typeOf e) in
       mk_kind "CilEderef" [("e", cil_expr_to_json tbl e);
                             ("ty", cil_type_to_json tbl pointee_ty)],
       pointee_ty
@@ -366,7 +366,7 @@ and apply_offset_json tbl base base_ty = function
        ("ty", cil_type_to_json tbl fi.ftype)] in
     apply_offset_json tbl field_e fi.ftype rest
   | Index (idx, rest) ->
-    let elem_ty = match (Ast_types.unroll base_ty).tnode with
+    let elem_ty = match (Ast_utils_compat.ty_unroll base_ty).tnode with
       | TArray (t, _) -> t
       | TPtr t -> t
       | _ -> base_ty in
@@ -447,7 +447,7 @@ let rec acsl_term_to_json tbl (t : term) : Yojson.Basic.t =
       | Ctype t -> t
       | _ -> Cil_const.intType (* fallback: Theoretically, logic var will not have array subscript access *)
     in
-    let elem_typ = match (Ast_types.unroll start_typ).tnode with
+    let elem_typ = match (Ast_utils_compat.ty_unroll start_typ).tnode with
       | TArray (t, _) -> t
       | TPtr t -> t
       | _ -> start_typ
@@ -461,7 +461,7 @@ let rec acsl_term_to_json tbl (t : term) : Yojson.Basic.t =
     (* TMem is a pointer dereference, starting typ = pointee of pointer *)
     let pointee_typ = match t1.term_type with
       | Ctype pt ->
-        (match (Ast_types.unroll pt).tnode with
+        (match (Ast_utils_compat.ty_unroll pt).tnode with
          | TPtr t -> t
          | TArray (t, _) -> t
          | _ -> pt)
@@ -583,7 +583,7 @@ and acsl_apply_toffset tbl current_typ base = function
   | TNoOffset -> base
   | TField (fi, rest) -> acsl_apply_offset tbl current_typ base rest fi
   | TIndex (idx, rest) ->
-    let elem_typ = match (Ast_types.unroll current_typ).tnode with
+    let elem_typ = match (Ast_utils_compat.ty_unroll current_typ).tnode with
       | TArray (t, _) -> t
       | TPtr t -> t
       | _ -> current_typ
@@ -1199,7 +1199,7 @@ let extern_var_to_json tbl (vi : varinfo) : Yojson.Basic.t =
   ] in
   mk_kind "Gvar" [("var", var)]
 
-let internal_fun_to_json tbl kf (fundec : fundec) (loc : location) : Yojson.Basic.t =
+let internal_fun_to_json tbl kf (fundec : fundec) (loc : Ast_utils_compat.loc) : Yojson.Basic.t =
   let func_json = `Assoc [
     ("cil_fn_return", cil_type_to_json tbl (Kernel_function.get_return_type kf));
     ("cil_fn_params", `List (List.map (fun vi ->
@@ -1228,7 +1228,7 @@ let external_fun_to_json tbl (vi : varinfo) : Yojson.Basic.t =
      emit "_id<N>" triggers frama-c "unbound logic variable" annot-error.
      Use Globals.Functions.mem to guard first. If failed, use Kernel.fatal abort instead of silent.
      fallback to the old synthetic-ID path (fallback = resurrect the original bug). *)
-  let ret = match (Ast_types.unroll vi.vtype).tnode with
+  let ret = match (Ast_utils_compat.ty_unroll vi.vtype).tnode with
     | TFun (ret, _params, _va) -> ret
     | _ -> vi.vtype in
   if not (Globals.Functions.mem vi) then
@@ -1481,7 +1481,7 @@ let dump_project () : Yojson.Basic.t =
 
   (* Pass 2: external function decls + extern variable decls *)
   List.iter (fun g -> match g with
-    | GFunDecl (_, vi, _) when Ast_types.is_fun vi.vtype
+    | GFunDecl (_, vi, _) when Ast_utils_compat.ty_is_fun vi.vtype
                              && not (Hashtbl.mem defined_func_ids vi.vid) ->
       let id = var_id tbl vi in
       Hashtbl.replace defined_func_ids vi.vid ();

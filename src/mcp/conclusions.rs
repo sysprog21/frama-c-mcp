@@ -102,6 +102,7 @@ pub fn profile_evidence_error(
             pointer_rte_requested: profile.rte_pointer == Some(true),
             builtin_models: (profile.builtin_models == Some(true))
                 .then(crate::mcp::server::builtin_models_digest),
+            inline_calls: Vec::new(),
         });
         if receipt.pointer("/subject/project_load") != Some(&expected_load) {
             return Some(format!(
@@ -275,7 +276,7 @@ impl FramaCMcpServer {
                 // Persisted conclusions can outlive the session profile
                 // registry.
                 None if requested_profile.is_none() => None,
-                None => return Err(unknown_verify_profile(name, &state.verification_profiles)),
+                None => return Err(unknown_verify_profile(name, &state)),
                 Some(profile) => {
                     if profile.model.is_none()
                         || profile.provers.is_empty()

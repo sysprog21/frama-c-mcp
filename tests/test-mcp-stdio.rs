@@ -34,6 +34,7 @@ mod harness;
 #[path = "support/receipt.rs"]
 mod receipt_fixture;
 
+use frama_c_mcp::mcp::server::bare_marker;
 use frama_c_mcp::mcp::server::receipt::{ISOLATED_RETRY_NO_AST, RECEIPT_SCHEMA};
 
 use std::path::{Path, PathBuf};
@@ -602,10 +603,19 @@ async fn read_only_list_tools_return_stable_shapes() {
         annotation
     );
 
-    let err = raw_call(&client, "list", json!({"kind": "declarations"}))
+    // Answered from the declAttributes table, the only declarations request
+    // 33.0 and 34.0~beta register. Markers are not asserted: 34.0~beta
+    // prefixes them with "code:".
+    let declarations = call_tool_json(&client, "list", json!({"kind": "declarations"}))
         .await
-        .expect_err("list(kind=declarations) should report unavailable request");
-    assert!(err.contains("kernel.ast.getDeclarations"), "{err}");
+        .expect("list(kind=declarations)");
+    let declarations = declarations.as_array().expect("declarations array");
+    assert!(!declarations.is_empty(), "{declarations:?}");
+    for row in declarations {
+        for key in ["decl", "kind", "self", "name", "label", "source"] {
+            assert!(row.get(key).is_some(), "{key} missing from {row}");
+        }
+    }
 
     let _ = client.cancel().await;
 }
@@ -1243,7 +1253,11 @@ async fn run_wp_prop_narrows_the_proved_goals() {
 
     let all = receipt_goals(&run(None).await.unwrap());
     let two = receipt_goals(&run(Some("two")).await.unwrap());
-    let without_one = receipt_goals(&run(Some("-one")).await.unwrap());
+    let excluded = run(Some("-one")).await.unwrap();
+    let without_one = receipt_goals(&excluded);
+    assert!(excluded["frama_c_options"].as_array().is_some_and(|args| {
+        args.iter().any(|arg| arg == "-wp-prop=-one")
+    }), "{excluded:?}");
 
     assert!(all.len() > 3, "the unfiltered run proved too little to compare: {all:?}");
     assert_eq!(two.len(), 1, "prop two: {two:?}");
@@ -1272,6 +1286,183 @@ async fn run_wp_prop_narrows_the_proved_goals() {
         format!("{refused:?}").contains("selects no property"),
         "a filter that selects nothing must be refused: {refused:?}"
     );
+    let _ = client.cancel().await;
+}
+
+/// A narrowed socket run selects the same obligations in a fresh session as
+/// after an unfiltered run.
+///
+/// The selection is read off the kernel property table before proofs are
+/// scheduled. Call-site preconditions and exit conditions are registered there
+/// lazily, so a fresh session had nothing to name and dropped them; the same
+/// filter after an unfiltered run found them already registered. Compared as
+/// sets of stable goal ids, because a count that agrees can hide which
+/// obligations were generated.
+#[tokio::test]
+async fn a_narrowed_socket_run_selects_the_same_obligations_in_a_fresh_session() {
+    let fixture = workspace_path("tests/fixtures/prop-exclude-scope.c");
+    let goal_ids = |result: &Value| -> std::collections::BTreeSet<String> {
+        result["proof_receipt"]["goals"]
+            .as_array()
+            .map(|goals| {
+                goals
+                    .iter()
+                    .filter_map(|goal| goal["stable_goal_id"].as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let session = |unfiltered_first: bool| {
+        let fixture = fixture.clone();
+        async move {
+            let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+            call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()], "rte": true}))
+                .await
+                .unwrap();
+            let run = |prop: Option<&str>| {
+                let mut args = json!({"functions": ["pop"], "timeout": 5, "cache": "None"});
+                if let Some(prop) = prop {
+                    args["prop"] = json!(prop);
+                }
+                call_tool_json(&client, "run_wp", args)
+            };
+            let unfiltered = if unfiltered_first { Some(goal_ids(&run(None).await.unwrap())) } else { None };
+            let narrowed = goal_ids(&run(Some("-@terminates")).await.unwrap());
+            let _ = client.cancel().await;
+            (unfiltered, narrowed)
+        }
+    };
+
+    let (full, after_unfiltered) = session(true).await;
+    let (_, fresh) = session(false).await;
+    let full = full.unwrap();
+    assert_eq!(
+        after_unfiltered.len() + 1,
+        full.len(),
+        "the filter should drop exactly the termination goal: {after_unfiltered:?} of {full:?}"
+    );
+    assert!(after_unfiltered.is_subset(&full), "{after_unfiltered:?} of {full:?}");
+    assert_eq!(
+        fresh, after_unfiltered,
+        "a fresh session selected different obligations than one after an unfiltered run"
+    );
+}
+
+/// A filtered run leaves nothing behind for the next run in the session.
+///
+/// WP's property filter is process state on a long-lived Frama-C. It is set
+/// only when a call names one, so a later call that names none would inherit
+/// it unless it is cleared.
+#[tokio::test]
+async fn an_unfiltered_run_after_a_filtered_one_matches_a_fresh_unfiltered_run() {
+    let fixture = workspace_path("tests/fixtures/prop-named-asserts.c");
+    let goal_ids = |result: &Value| -> std::collections::BTreeSet<String> {
+        result["proof_receipt"]["goals"]
+            .as_array()
+            .map(|goals| goals.iter().filter_map(|g| g["stable_goal_id"].as_str()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let session = |filtered_first: bool| {
+        let fixture = fixture.clone();
+        async move {
+            let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+            call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()], "rte": true}))
+                .await
+                .unwrap();
+            if filtered_first {
+                call_tool_json(&client, "run_wp", json!({"functions": ["f"], "timeout": 3, "prop": "two"}))
+                    .await
+                    .unwrap();
+            }
+            let run = call_tool_json(&client, "run_wp", json!({"functions": ["f"], "timeout": 3, "cache": "None"}))
+                .await
+                .unwrap();
+            let _ = client.cancel().await;
+            (goal_ids(&run), run["effective_wp_config"]["prop"].clone())
+        }
+    };
+    let (after, after_prop) = session(true).await;
+    let (fresh, fresh_prop) = session(false).await;
+    assert_eq!(after, fresh, "a filtered run changed what the next unfiltered run proved");
+    assert_eq!(after_prop, fresh_prop, "the effective filter was inherited: {after_prop:?} against {fresh_prop:?}");
+}
+
+/// A run reports its own targets' goals, not those of an earlier run.
+///
+/// WP's goal table is cumulative on the long-lived Frama-C, and the run reads
+/// it back whole.
+#[tokio::test]
+async fn a_run_reports_only_its_own_targets_goals() {
+    let fixture = workspace_path("tests/fixtures/prop-exclude-scope.c");
+    let goal_ids = |result: &Value| -> std::collections::BTreeSet<String> {
+        result["proof_receipt"]["goals"]
+            .as_array()
+            .map(|goals| goals.iter().filter_map(|g| g["stable_goal_id"].as_str()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let session = |first: Option<&'static str>| {
+        let fixture = fixture.clone();
+        async move {
+            let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+            call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()], "rte": true}))
+                .await
+                .unwrap();
+            if let Some(first) = first {
+                call_tool_json(&client, "run_wp", json!({"functions": [first], "timeout": 5}))
+                    .await
+                    .unwrap();
+            }
+            let run = call_tool_json(&client, "run_wp", json!({"functions": ["pop_one"], "timeout": 5, "cache": "None"}))
+                .await
+                .unwrap();
+            let _ = client.cancel().await;
+            goal_ids(&run)
+        }
+    };
+    let after = session(Some("pop")).await;
+    let fresh = session(None).await;
+    assert_eq!(after, fresh, "the run reported goals of an earlier run's target");
+}
+
+/// A sandbox run proves the properties its prop selects and no others.
+///
+/// The sandbox socket path stored the filter and reported it as effective, but
+/// started proofs on the function declarations, which request every goal, and
+/// read the whole table back.
+#[tokio::test]
+async fn a_sandbox_run_honours_prop() {
+    let fixture = workspace_path("tests/fixtures/prop-named-asserts.c");
+    let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+    call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()], "rte": true}))
+        .await
+        .unwrap();
+    let created = call_tool_json(&client, "create_sandbox", json!({"function": "f", "experiment_id": "propbox"}))
+        .await
+        .unwrap();
+    let sandbox = created["sandbox_name"].as_str().expect("sandbox name").to_string();
+    let goals = |result: &Value| -> Vec<String> {
+        result["proof_receipt"]["goals"]
+            .as_array()
+            .map(|goals| goals.iter().filter_map(|g| g["stable_goal_id"].as_str()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let run = |prop: Option<&str>| {
+        let mut args = json!({"functions": [&sandbox], "timeout": 3});
+        if let Some(prop) = prop {
+            args["prop"] = json!(prop);
+        }
+        call_tool_json(&client, "run_wp", args)
+    };
+    let all = goals(&run(None).await.unwrap());
+    let two = goals(&run(Some("two")).await.unwrap());
+    let without_one = goals(&run(Some("-one")).await.unwrap());
+    assert!(all.len() > 3, "the unfiltered run proved too little to compare: {all:?}");
+    assert_eq!(two.len(), 1, "prop two: {two:?}");
+    assert!(all.contains(&two[0]), "{two:?} against {all:?}");
+    assert_eq!(without_one.len(), all.len() - 1, "prop -one: {without_one:?} against {all:?}");
+    let refused = raw_call(&client, "run_wp", json!({"functions": [&sandbox], "prop": "no_such_name"})).await;
+    assert!(format!("{refused:?}").contains("selects no property"), "{refused:?}");
     let _ = client.cancel().await;
 }
 
@@ -1545,6 +1736,84 @@ async fn smoke_tests_reach_the_isolated_prover_route() {
     let _ = client.cancel().await;
 }
 
+#[tokio::test]
+async fn guaranteed_rte_reaches_check_socket_and_cli() {
+    let fixture = workspace_path("tests/fixtures/guaranteed-rte.c");
+    let file = fixture.to_str().unwrap();
+    let client = spawn_mcp_client("").await;
+    for (function, isolated) in [
+        (None, false),
+        (None, true),
+        (Some("broken"), false),
+        (Some("broken"), true),
+        (Some("main"), false),
+        (Some("main"), true),
+    ] {
+        let mut params = json!({"files": [file], "function": function, "detail": "full"});
+        if isolated {
+            params["provers"] = json!(["qed"]);
+        }
+        let result = call_tool_json(&client, "check", params).await.unwrap();
+        let gap = &result["wp"]["rte_diagnostic_gap"];
+        let incomplete = result["incomplete"].as_array().unwrap();
+        if function != Some("main") {
+            assert_eq!(result["verdict"], "incomplete", "{result:?}");
+            assert_eq!(gap["code"], "RTE_GUARANTEED", "{result:?}");
+            assert_all_wp_goals_proved(&result["wp"], isolated);
+            assert_eq!(gap["finding_count"], 1, "{gap:?}");
+            assert_eq!(gap["findings"][0]["source"]["line"], 6, "{gap:?}");
+            assert!(incomplete.contains(gap), "{incomplete:?}");
+            assert_eq!(result["wp"]["proof_receipt"]["reported"]["rte_diagnostic_gap"], *gap);
+        } else {
+            assert!(gap.is_null(), "{result:?}");
+            assert!(!incomplete.iter().any(|item| item["code"] == "RTE_GUARANTEED"), "{result:?}");
+        }
+    }
+    let _ = client.cancel().await;
+}
+
+fn assert_all_wp_goals_proved(wp: &Value, isolated: bool) {
+    if isolated {
+        let attempt = &wp["wp_attempts"][0];
+        assert!(attempt["total_goals"].as_u64().is_some_and(|n| n > 0), "{attempt:?}");
+        assert_eq!(attempt["proved_goals"], attempt["total_goals"], "{attempt:?}");
+    } else {
+        assert!(wp["measurement"]["goals"].as_u64().is_some_and(|n| n > 0), "{wp:?}");
+        assert_eq!(wp["measurement"]["unproved"], 0, "{wp:?}");
+    }
+}
+
+#[tokio::test]
+async fn guaranteed_rte_survives_a_log_drain_and_reaches_sandboxes() {
+    let fixture = workspace_path("tests/fixtures/guaranteed-rte.c");
+    let client = spawn_mcp_client("").await;
+    call_tool_json(&client, "reload_project", json!({
+        "files": [fixture.to_str().unwrap()], "rte": false,
+    })).await.unwrap();
+    for _ in 0..2 {
+        let run = call_tool_json(&client, "run_wp", json!({
+            "functions": ["broken"], "cache": "None",
+        })).await.unwrap();
+        let gap = &run["rte_diagnostic_gap"];
+        assert_eq!(gap["code"], "RTE_GUARANTEED", "{run:?}");
+        assert_eq!(run["proof_receipt"]["reported"]["rte_diagnostic_gap"], *gap);
+        call_tool_json(&client, "context", json!({"want": ["messages"]})).await.unwrap();
+    }
+    let created = call_tool_json(&client, "create_sandbox", json!({
+        "function": "broken", "experiment_id": unique_experiment_id("rte"),
+    })).await.unwrap();
+    let sandbox = created["sandbox_name"].as_str().unwrap();
+    for isolated in [false, true] {
+        let mut params = json!({"functions": [sandbox], "cache": "None"});
+        if isolated {
+            params["provers"] = json!(["qed"]);
+        }
+        let run = call_tool_json(&client, "run_wp", params).await.unwrap();
+        assert_eq!(run["rte_diagnostic_gap"]["code"], "RTE_GUARANTEED", "{run:?}");
+    }
+    let _ = client.cancel().await;
+}
+
 /// The message-derived gates reach the isolated prover route too.
 ///
 /// Plural provers send a run down the isolated CLI route, which never touches
@@ -1591,6 +1860,109 @@ async fn message_gates_reach_the_isolated_prover_route() {
         codes(&isolated).contains(&"GENERATED_CALLEE_SPEC".to_string()),
         "naming a prover switched the gate off: {isolated:?}"
     );
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn check_reports_isolated_batch_counts_without_socket_goal_rows() {
+    for (fixture, expect_open) in [("abs-int-fixed.c", false), ("abs-int-buggy.c", true)] {
+        let file = workspace_path(&format!("tests/fixtures/{fixture}"));
+        let client = spawn_mcp_client(file.to_str().unwrap()).await;
+        call_tool_json(&client, "run_wp", json!({
+            "functions": ["abs_int"], "prover": "alt-ergo", "cache": "None",
+        })).await.unwrap();
+        let socket = call_tool_json(&client, "get_wp_goals", json!({"function": "abs_int"}))
+            .await.unwrap();
+        assert!(socket.as_array().is_some_and(|rows| !rows.is_empty()), "{socket:?}");
+
+        let result = call_tool_json(&client, "check", json!({
+            "function": "abs_int",
+            "want": ["wp"],
+            "provers": ["qed"],
+            "detail": "full",
+        })).await.unwrap();
+        let attempts = &result["wp"]["wp_attempts"];
+        let attempt = &attempts[0];
+        assert_eq!(attempt["exit_code"], 0, "{result:?}");
+        let proved = attempt["proved_goals"].as_u64().expect("proved batch count");
+        let total = attempt["total_goals"].as_u64().expect("total batch count");
+        assert!(total > 0 && proved <= total, "{attempt:?}");
+        assert_eq!(proved < total, expect_open, "{attempt:?}");
+        assert!(result["wp"]["drained"].is_null(), "{result:?}");
+        assert!(result["wp_goals"].is_null(), "{result:?}");
+        assert_eq!(result["verdict"], "incomplete", "{result:?}");
+        let gaps = result["incomplete"].as_array().unwrap();
+        let batch = gaps.iter().find(|gap| gap["code"] == "WP_ISOLATED_GOALS_UNAVAILABLE")
+            .unwrap_or_else(|| panic!("isolated gap missing: {gaps:?}"));
+        assert_eq!(batch["completed_attempts"], 1);
+        assert_eq!(batch["failed_attempts"], 0);
+        assert_eq!(batch["attempt_counts"][0]["open_goals"], total - proved);
+        assert!(!gaps.iter().any(|gap| matches!(gap["code"].as_str(),
+            Some("WP_STILL_RUNNING" | "WP_NOT_RUN" | "GOAL_NOT_VALID"))), "{gaps:?}");
+        assert_eq!(result["proof_receipt"]["reported"]["wp_attempts"], *attempts);
+        assert_eq!(result["proof_receipt"]["goals_status_source"], "unavailable_isolated_cli_attempts");
+        assert_eq!(result["recommended_next_call"]["tool"], "run_wp");
+        assert_eq!(result["recommended_next_call"]["args"]["functions"], json!(["abs_int"]));
+        let diff = raw_call(&client, "get_wp_goals", json!({
+            "function": "abs_int",
+            "since": result["proof_receipt"]["sha256"],
+        })).await;
+        let error = diff.expect_err("an isolated receipt has no goals to diff");
+        assert!(error.contains("has no per-goal results"), "{error}");
+        let _ = client.cancel().await;
+    }
+}
+
+#[tokio::test]
+async fn isolated_wp_accepts_a_negative_property_selector() {
+    let file = workspace_path("tests/fixtures/prop-named-asserts.c");
+    let client = spawn_mcp_client(file.to_str().unwrap()).await;
+    let run = |prop: Option<&str>| {
+        call_tool_json(&client, "run_wp", json!({
+            "functions": ["f"],
+            "provers": ["qed"],
+            "timeout": 3,
+            "prop": prop,
+        }))
+    };
+
+    let unfiltered = run(None).await.unwrap();
+    let total = unfiltered["wp_attempts"][0]["total_goals"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("missing unfiltered goal count: {unfiltered:?}"));
+    assert!(total > 1, "{unfiltered:?}");
+    for prop in ["-one", "-@terminates"] {
+        let result = run(Some(prop)).await.unwrap();
+        let attempt = &result["wp_attempts"][0];
+        assert_eq!(attempt["success"], true, "{result:?}");
+        assert_eq!(attempt["total_goals"], total - 1, "{prop}: {attempt:?}");
+    }
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn check_reports_failed_isolated_wp_attempts() {
+    let file = workspace_path("tests/fixtures/abs-int-fixed.c");
+    let client = spawn_mcp_client(file.to_str().unwrap()).await;
+    let result = call_tool_json(&client, "check", json!({
+        "function": "abs_int",
+        "want": ["wp"],
+        "provers": ["frama-mcp-missing-prover-test"],
+        "rte_pointer": true,
+    })).await.unwrap();
+    let attempt = &result["wp"]["wp_attempts"][0];
+    assert_eq!(attempt["success"], false, "{result:?}");
+    assert!(attempt["exit_code"].as_u64().is_some_and(|code| code != 0), "{attempt:?}");
+    assert!(result["wp_goals"].is_null(), "{result:?}");
+    let pointer = &result["rte_coverage"]["pointer_formation"];
+    assert_eq!(pointer.get("enabled"), Some(&Value::Null), "{pointer:?}");
+    assert_eq!(pointer["requested"], true, "{pointer:?}");
+    assert_eq!(result["wp"]["rte_coverage"], result["rte_coverage"]);
+    let gaps = result["incomplete"].as_array().unwrap();
+    assert!(gaps.iter().any(|gap| gap["code"] == "WP_NOT_RUN"), "{gaps:?}");
+    assert!(!gaps.iter().any(|gap| matches!(gap["code"].as_str(),
+        Some("WP_STILL_RUNNING" | "WP_ISOLATED_GOALS_UNAVAILABLE"))), "{gaps:?}");
+    assert_eq!(result["recommended_next_call"]["tool"], "run_wp");
     let _ = client.cancel().await;
 }
 
@@ -1827,6 +2199,103 @@ async fn wp_messages_that_void_a_proof_block_the_verdict() {
     }
 }
 
+/// The major version of the Frama-C the stdio harness will spawn.
+fn installed_frama_c_major() -> u32 {
+    let binary = std::env::var_os("FRAMA_C_BIN").unwrap_or_else(|| "frama-c".into());
+    let output = std::process::Command::new(binary).arg("-version").output().unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .split(|c: char| !c.is_ascii_digit())
+        .find_map(|part| part.parse().ok())
+        .expect("frama-c -version printed no number")
+}
+
+/// Selenium warns for bit-field accesses, while Arsenic is silent. Both
+/// releases report the allocation evidence and keep the clean control clear.
+#[tokio::test]
+async fn bitfield_and_allocation_diagnostics_per_frama_c_version() {
+    let major = installed_frama_c_major();
+    let codes_of = |result: &Value| -> Vec<(String, String)> {
+        result["incomplete"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        (
+                            item["code"].as_str().unwrap_or_default().to_string(),
+                            item["evidence"].as_str().unwrap_or("message").to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let run = |file: &'static str, function: Option<&'static str>| async move {
+        let fixture = workspace_path(&format!("tests/fixtures/{file}"));
+        let client = spawn_mcp_client(fixture.to_str().unwrap()).await;
+        // WP alone and without RTE guards, which is how the measurements were
+        // taken: the default adds pointer guards that time out on these
+        // fixtures and an EVA run that wants a main.
+        let mut args = json!({
+            "files": [fixture.to_str().unwrap()],
+            "timeout": 5,
+            "rte": false,
+            "want": ["wp"],
+        });
+        if let Some(function) = function {
+            args["function"] = json!(function);
+        }
+        let result = call_tool_json(&client, "check", args).await.unwrap();
+        let _ = client.cancel().await;
+        result
+    };
+    let has = |codes: &[(String, String)], code: &str, evidence: Option<&str>| {
+        codes
+            .iter()
+            .any(|(c, e)| c == code && evidence.is_none_or(|want| e == want))
+    };
+
+    let control = run("wp-clean-control.c", None).await;
+    let control_codes = codes_of(&control);
+    // Leaving EVA out and loading without RTE are the expected gaps.
+    // VALID_UNDER_HYP is the function's own requires, which no caller in the
+    // file discharges; it is how check treats any contract with a requires and
+    // has nothing to do with the diagnostics under test. Nothing else may
+    // appear, and in particular neither WP message code.
+    assert!(
+        control_codes.iter().all(|(code, _)| matches!(
+            code.as_str(),
+            "EVA_NOT_REQUESTED" | "RTE_DISABLED" | "VALID_UNDER_HYP"
+        )),
+        "{control:?}"
+    );
+
+    let bitfield = run("wp-bitfield.c", None).await;
+    let bitfield_codes = codes_of(&bitfield);
+    assert_eq!(
+        has(&bitfield_codes, "WP_UNSOUND_ENCODING", Some("message")),
+        major >= 34,
+        "{bitfield:?}",
+    );
+
+    let model = run("wp-alloc-model.c", None).await;
+    assert!(has(&codes_of(&model), "WP_ALLOCATION_UNMODELED", None), "{model:?}");
+
+    // The structural property-table finding is available on both releases.
+    let custom = run("wp-alloc-custom.c", None).await;
+    assert!(
+        has(&codes_of(&custom), "WP_ALLOCATION_UNMODELED", Some("property_table")),
+        "{custom:?}"
+    );
+
+    // A scoped caller proof also depends on its direct callees' clauses.
+    let scoped = run("wp-alloc-custom.c", Some("use")).await;
+    let clauses = scoped["incomplete"].as_array().unwrap().iter()
+        .find(|gap| gap["code"] == "WP_ALLOCATION_UNMODELED" && gap["evidence"] == "property_table")
+        .unwrap_or_else(|| panic!("no allocation evidence: {scoped:?}"));
+    assert_eq!(clauses["clause_count"], 2, "{clauses:?}");
+}
+
 /// An `axiomatic` block injects, and its axioms are owned rather than hidden.
 ///
 /// The block form used to come back as "ACSL syntax error in global
@@ -2055,8 +2524,8 @@ async fn context_marker_at_resolves_a_source_position() {
         .as_i64()
         .unwrap_or_else(|| panic!("{statement:?}"));
     assert_eq!(
-        statement["marker"],
-        json!(format!("#s{stmt_id}")),
+        bare_marker(statement["marker"].as_str().expect("statement marker")),
+        format!("#s{stmt_id}"),
         "stmt_id is the marker's digits, and that is what makes it usable: {statement:?}"
     );
 
@@ -2398,6 +2867,43 @@ async fn run_wp_prop_filter_includes_global_axioms() {
     .expect("global axiom was rejected by prop selection");
     assert_eq!(run["effective_wp_config"]["prop"]["effective"], "bogus", "global axiom was silently omitted: {run:?}");
     assert_eq!(run["effective_wp_config"]["prop"]["effective_known"], true, "global axiom selection was not recorded: {run:?}");
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn a_function_scoped_proof_reports_an_explicitly_selected_global_lemma() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lemma.c");
+    std::fs::write(&file, "/*@ lemma unprovable: \\false; */\nvoid target(void) {}\n").unwrap();
+    let client = spawn_mcp_client(file.to_str().unwrap()).await;
+    let scoped = call_tool_json(&client, "run_wp", json!({
+        "functions": ["target"], "prop": "unprovable", "timeout": 1,
+    })).await.unwrap();
+    let goals = scoped["proof_receipt"]["goals"].as_array().expect("receipt goals");
+    assert_eq!(goals.len(), 1, "{scoped:?}");
+    assert_eq!(goals[0]["fct"], Value::Null, "{goals:?}");
+    assert_ne!(goals[0]["status"], "valid", "{goals:?}");
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn an_unproved_late_property_is_reported_even_when_the_queue_drained() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("late.c");
+    std::fs::write(&file, r#"
+/*@ requires positive: n > 0; assigns \nothing; */
+void callee(int n) {}
+/*@ ensures return_zero: \result == 0; assigns \nothing; */
+int caller(int n) { callee(n); return 0; }
+"#).unwrap();
+    let client = spawn_mcp_client(file.to_str().unwrap()).await;
+    let response = call_tool_json(&client, "run_wp", json!({
+        "functions": ["caller"], "prop": "return_zero,positive",
+    })).await.unwrap();
+    assert_eq!(response["drained"], true, "{response:?}");
+    assert_eq!(response["property_selection_incomplete"], true, "{response:?}");
+    assert_eq!(response["unresolved_properties"].as_array().unwrap().len(), 1, "{response:?}");
+    assert_eq!(response["proof_receipt"]["reported"]["property_selection_incomplete"], true);
     let _ = client.cancel().await;
 }
 
@@ -3020,6 +3526,25 @@ fn assert_vc_details_shape(details: &Value) {
                 above.contains(&formula),
                 "hypothesis {formula} missing: {sequent}"
             );
+        }
+    }
+
+    // Every failing VC carries the triage block, and a proved one does not.
+    for vc in details["vcs"].as_array().into_iter().flatten() {
+        match vc.get("failure_classification") {
+            Some(_) => {
+                let triage = &vc["triage"];
+                assert!(triage["clause"]["kind"].as_str().is_some(), "{vc:?}");
+                // The status is the goal's own, not a second classification.
+                assert_eq!(
+                    triage["status"].as_str(),
+                    vc["normalized_status"].as_str().or(vc["status"].as_str()),
+                    "{vc:?}"
+                );
+                assert!(triage["sequent_available"].as_bool().is_some(), "{vc:?}");
+                assert!(triage["next"].as_str().is_some(), "{vc:?}");
+            }
+            None => assert!(vc.get("triage").is_none(), "{vc:?}"),
         }
     }
     assert!(vc["clause"]["kind"].as_str().is_some(), "{:?}", vc);
@@ -5301,11 +5826,12 @@ async fn tutorial_modular_sandbox_uses_header_contracts() {
             .count();
         total += goals.len();
     }
-    assert_eq!(
-        (proved, total),
-        (28, 28),
-        "tutorial modular WP baseline changed"
-    );
+    // Selenium splits four additional assigns goals, all discharged by Qed.
+    let expected = match installed_frama_c_major() {
+        34 => 32,
+        _ => 28,
+    };
+    assert_eq!((proved, total), (expected, expected), "tutorial modular WP baseline changed");
 
     let _ = client.cancel().await;
 }
@@ -5371,6 +5897,7 @@ async fn check_running_eva_alone_accepts_ilevel_and_echoes_options() {
         .clone();
 
     assert_eva_run_shape(&result);
+    assert!(result["effective_options"]["partition_history"].is_number(), "{result:?}");
     assert_eq!(result["requested_options"]["main_function"], "eva_main");
     assert_eq!(result["requested_options"]["slevel"], 8);
     assert_eq!(result["requested_options"]["ilevel"], 16);
@@ -6067,7 +6594,9 @@ async fn context_callers_returns_stable_shape_after_eva() {
     assert!(caller["caller"].as_str().is_some(), "{:?}", caller);
     assert!(caller["callee"].as_str().is_some(), "{:?}", caller);
     assert!(caller["stmt"].as_str().is_some(), "{:?}", caller);
-    assert!(caller["rank"].as_u64().is_some(), "{:?}", caller);
+    let marker = caller["stmt"].as_str().expect("statement marker");
+    let sid = bare_marker(marker).strip_prefix("#k").expect("statement-start marker");
+    assert_eq!(caller["rank"].as_u64(), Some(sid.parse().expect("numeric sid")), "{caller:?}");
 
     let _ = client.cancel().await;
 }
@@ -8597,21 +9126,36 @@ async fn a_run_can_be_capped_or_cancelled_when_its_timeout_was_too_high() {
     // The other way out, against a run that is genuinely in flight. Both calls
     // are outstanding at once, which is the only way a cancel is reachable and
     // is also what makes the assertions after it matter.
-    let long_run = call_tool_json(&client, "run_wp", json!({
-        "functions": ["slow"],
-        "timeout": 60,
-        "cache": "None",
-    }));
-    let canceller = async {
-        // Late enough that config, RTE generation and scheduling are done, so
-        // there is a queue to empty rather than an empty one to no-op on.
-        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-        call_tool_json(&client, "run_wp", json!({"cancel": true})).await
+    let (stopped, stopped_after, cancelled) = {
+        let long_run = call_tool_json(&client, "run_wp", json!({
+            "functions": ["slow"],
+            "timeout": 60,
+            "cache": "None",
+        }));
+        tokio::pin!(long_run);
+        let long_run_started = std::time::Instant::now();
+        // A cancel that lands before the run reaches the scheduler empties nothing
+        // and leaves no mark, so one fixed delay is a guess about how fast this
+        // machine is: a slow runner gets past it before there is a queue, and the
+        // run then spends the whole prover timeout. Cancel again every few seconds
+        // until the run returns. Only a cancel after scheduling can end it early,
+        // so the bound below still says the cancel reached WP. A persistent
+        // no-op still spends the whole timeout and fails that bound.
+        let mut cancelled = None;
+        let (stopped, stopped_after) = loop {
+            tokio::select! {
+                // The run wins a tie, and its time is taken when it returns, so
+                // a cancel sent just before it does not count against the bound.
+                biased;
+                run = &mut long_run => break (run, long_run_started.elapsed()),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(6)) => {
+                    cancelled = Some(call_tool_json(&client, "run_wp", json!({"cancel": true})).await.unwrap());
+                }
+            }
+        };
+        let cancelled = cancelled.expect("the run returned before any cancel was sent");
+        (stopped, stopped_after, cancelled)
     };
-    let long_run_started = std::time::Instant::now();
-    let (stopped, cancelled) = tokio::join!(long_run, canceller);
-    let stopped_after = long_run_started.elapsed();
-    let cancelled = cancelled.unwrap();
     assert_eq!(cancelled["cancelled"], true, "{cancelled:?}");
 
     // Shape, not emptiness: the counters come back after the queue was dropped,
@@ -8904,6 +9448,7 @@ async fn check_returns_one_field_set_on_both_paths() {
         "proof_receipt",
         "recommended_next_call",
         "reload",
+        "rte_coverage",
         "schema",
         "temporary_source_dir",
         "verdict",
@@ -10848,10 +11393,8 @@ async fn advice_is_carried_once_per_category_over_the_wire() {
             .or_default() += 1;
     }
     //
-    // Two categories since termination_unproved was split out of timeout:
-    // bubble_sort's loops carry no variant, so their terminates goals time out
-    // for want of a measure rather than of time, and are classified as such.
-    // Those are fixed by the fixture's text, so their count is pinned exactly.
+    // Both releases leave the two termination obligations open. Selenium
+    // can report UNKNOWN for one of them where Arsenic reports TIMEOUT.
     let terminates = by_category.get("termination_unproved").copied().unwrap_or(0);
     assert_eq!(
         (by_category.get("timeout").copied().unwrap_or(0) + terminates, terminates),
@@ -12735,6 +13278,100 @@ async fn rte_pointer_checks_pointers_formed_before_their_bound_test() {
     let _ = client.cancel().await;
 }
 
+/// Frama-C 33 generates a validity obligation for a loaded callback. The
+/// Typed model leaves it open, even though the code only returns the pointer.
+#[tokio::test]
+async fn a_function_pointer_formation_goal_is_left_open() {
+    let fixture = workspace_path("tests/fixtures/pointer-function-value.c");
+    let client = spawn_mcp_client("").await;
+    let result = call_tool_json(&client, "check", json!({
+        "files": [fixture.to_str().unwrap()],
+        "function": "load_callback",
+        "rte_pointer": true,
+        "want": ["wp"],
+        "detail": "full",
+        "timeout": 2,
+    })).await.unwrap();
+    assert_eq!(result["rte_coverage"]["pointer_formation"]["enabled"], true, "{result:?}");
+    let goal = result["wp_goals"].as_array().unwrap().iter()
+        .find(|goal| goal["wpo"].as_str().is_some_and(|name| name.contains("pointer_value")))
+        .unwrap_or_else(|| panic!("missing function-pointer obligation: {result:?}"));
+    assert_eq!(goal["goal_kind"], "rte_pointer", "{goal:?}");
+    assert_ne!(goal["status"], "valid", "{goal:?}");
+    assert!(incomplete_codes(&result).contains(&"GOAL_NOT_VALID".to_owned()), "{result:?}");
+    let _ = client.cancel().await;
+}
+
+/// Pointer formation stays opt-in, so a clean proof cannot be read as covering
+/// it unless the response says so: check and run_wp both carry the coverage,
+/// an explicit false is the unset load (same identity), and a pointer that is
+/// formed and never dereferenced is only caught, and classified rte_pointer,
+/// when asked for.
+#[tokio::test]
+async fn pointer_formation_coverage_is_explicit_and_default_identity_is_kept() {
+    let fixture = workspace_path("tests/fixtures/pointer-formed-unread.c");
+    let client = spawn_mcp_client_in_dir("", None).await;
+    let run = |extra: Value| {
+        let client = &client;
+        let file = fixture.to_str().unwrap().to_string();
+        async move {
+            let mut args = json!({"files": [file], "want": ["wp"], "timeout": 2, "detail": "full"});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            call_tool_json(client, "check", args).await.unwrap()
+        }
+    };
+    let coverage = |payload: &Value| payload["rte_coverage"]["pointer_formation"]["enabled"].clone();
+
+    let default = run(json!({})).await;
+    assert_eq!(coverage(&default), false, "{default:?}");
+    assert_eq!(default["wp"]["rte_coverage"]["pointer_formation"]["enabled"], false, "{default:?}");
+    assert!(!incomplete_codes(&default).iter().any(|c| c == "GOAL_NOT_VALID"), "{default:?}");
+
+    let explicit_false = run(json!({"rte_pointer": false})).await;
+    assert_eq!(coverage(&explicit_false), false, "{explicit_false:?}");
+    assert_eq!(incomplete_codes(&default), incomplete_codes(&explicit_false));
+    assert_eq!(
+        default["proof_receipt"]["subject"]["project_load"],
+        explicit_false["proof_receipt"]["subject"]["project_load"],
+        "explicit false must be the same load identity as unset"
+    );
+    assert_eq!(
+        default["proof_receipt"]["subject"]["wp_config"],
+        explicit_false["proof_receipt"]["subject"]["wp_config"]
+    );
+
+    let asked = run(json!({"rte_pointer": true})).await;
+    assert_eq!(coverage(&asked), true, "{asked:?}");
+    assert_eq!(asked["wp"]["rte_coverage"]["pointer_formation"]["enabled"], true, "{asked:?}");
+    assert_eq!(asked["verdict"], "incomplete", "{asked:?}");
+    let goals = asked["wp_goals"].as_array().expect("full goal list");
+    let pointer_goal = goals
+        .iter()
+        .find(|g| g.to_string().contains("pointer_value"))
+        .unwrap_or_else(|| panic!("no pointer_value goal: {asked:?}"));
+    assert_eq!(pointer_goal["goal_kind"], "rte_pointer", "{pointer_goal}");
+    assert_ne!(pointer_goal["status"], "valid", "{pointer_goal}");
+
+    // The isolated CLI route (plural provers) carries the option too.
+    let isolated = run(json!({"rte_pointer": true, "provers": ["alt-ergo"]})).await;
+    assert_eq!(isolated["verdict"], "incomplete", "isolated route lost the option: {isolated:?}");
+    assert_eq!(coverage(&isolated), true, "{isolated:?}");
+
+    // run_wp reports it directly, for the session load.
+    let direct = call_tool_json(&client, "run_wp", json!({"timeout": 2})).await.unwrap();
+    assert_eq!(direct["rte_coverage"]["pointer_formation"]["enabled"], true, "{direct:?}");
+    let _ = client.cancel().await;
+
+    let client = spawn_mcp_client_in_dir("", None).await;
+    call_tool_json(&client, "reload_project", json!({"files": [fixture.to_str().unwrap()]})).await.unwrap();
+    let direct = call_tool_json(&client, "run_wp", json!({"timeout": 2})).await.unwrap();
+    assert_eq!(direct["rte_coverage"]["pointer_formation"]["enabled"], false, "{direct:?}");
+    assert!(!direct["frama_c_options"].to_string().contains("-warn-invalid-pointer"), "{direct:?}");
+    let _ = client.cancel().await;
+}
+
 /// EVA analyzes one function of two here and reports counter in {1}; a verdict
 /// without a gap would be about a program that never runs its thread.
 #[tokio::test]
@@ -13109,6 +13746,7 @@ async fn a_sandbox_inherits_the_projects_pointer_checks() {
         "{:?}",
         run["frama_c_options"]
     );
+    assert_eq!(run["rte_coverage"]["pointer_formation"]["enabled"], true, "{run:?}");
     let goals = call_tool_json(&client, "get_wp_goals", json!({"function": &sandbox})).await.unwrap();
     assert!(
         goals.as_array().expect("goal array").iter().any(|g| {
@@ -13228,4 +13866,426 @@ async fn summary_receipt_drops_goals_and_full_keeps_them() {
     let kept = full["proof_receipt"]["goals"].as_array().expect("full keeps goals");
     assert!(!kept.is_empty());
     assert!(full["proof_receipt"].get("goals_trimmed").is_none());
+}
+
+/// run_wp through its isolated retry, asking for WP's experimental
+/// memory-model check, with the proof run's real per-goal evidence read back.
+async fn memory_model_check_run(fixture: &str, functions: Value, check: bool) -> Value {
+    let c_file = workspace_path(fixture);
+    let c_file = c_file.to_str().expect("fixture path is utf-8");
+    let client = spawn_mcp_client(c_file).await;
+    let mut args = json!({
+        "provers": ["alt-ergo"],
+        "timeout": 10,
+        "cache": "None",
+    });
+    if !functions.is_null() {
+        args["functions"] = functions;
+    }
+    if check {
+        args["check_memory_model"] = json!(true);
+    }
+    let result = call_tool_json(&client, "run_wp", args).await.unwrap();
+    let _ = client.cancel().await;
+    result
+}
+
+/// -wp-fct caller with the flag: WP adds the call-site obligation for the
+/// hypothesis, it cannot be proved because caller passes &g, and the run says
+/// so per goal. Measured 6 of 7 on Frama-C 32.1 and 33.0.
+#[tokio::test]
+async fn the_memory_model_check_surfaces_an_unproved_call_site_obligation() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-hypothesis.c",
+        json!(["caller"]),
+        true,
+    )
+    .await;
+
+    let attempt = &run["wp_attempts"][0];
+    assert_eq!(attempt["proved_goals"], json!(6), "{run:?}");
+    assert_eq!(attempt["total_goals"], json!(7), "{run:?}");
+
+    let check = &attempt["memory_model_check"];
+    assert_eq!(check["report_available"], json!(true), "{run:?}");
+    assert_eq!(check["obligations_proved"], json!(0), "{run:?}");
+    assert_eq!(check["obligations_unproved"], json!(1), "{run:?}");
+    assert_eq!(check["all_attributed_goals_proved"], json!(false), "{run:?}");
+    let obligation = &check["obligations"][0];
+    assert_eq!(obligation["caller"], json!("caller"), "{run:?}");
+    assert_eq!(obligation["callee"], json!("two"), "{run:?}");
+    assert_eq!(obligation["proved"], json!(false), "{run:?}");
+    assert_ne!(obligation["verdict"], json!("valid"), "{run:?}");
+
+    // The receipt binds the effective setting and per-attempt evidence.
+    assert_eq!(
+        run["effective_wp_config"]["check_memory_model"]["effective"],
+        json!(true),
+        "{run:?}"
+    );
+    assert_eq!(check["complete"], json!(true), "{run:?}");
+    assert_eq!(
+        run["proof_receipt"]["reported"]["wp_attempts"][0]["memory_model_check"]["obligations_unproved"],
+        json!(1),
+        "{run:?}"
+    );
+    assert!(run.get("memory_model_check").is_none(), "{run:?}");
+    assert_eq!(
+        run["proof_receipt"]["wp"]["check_memory_model"]["effective"],
+        json!(true),
+        "{run:?}"
+    );
+}
+
+/// -wp-fct two with the flag: nothing in scope calls two, so no obligation
+/// exists, 6 of 6 proves, and the hypothesis is still reported assumed. The
+/// request for the check must not turn into a claim that it was checked.
+#[tokio::test]
+async fn the_memory_model_check_never_marks_an_unchecked_hypothesis_checked() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-hypothesis.c",
+        json!(["two"]),
+        true,
+    )
+    .await;
+
+    let attempt = &run["wp_attempts"][0];
+    assert_eq!(attempt["proved_goals"], json!(6), "{run:?}");
+    assert_eq!(attempt["total_goals"], json!(6), "{run:?}");
+
+    let check = &attempt["memory_model_check"];
+    assert_eq!(check["report_available"], json!(true), "{run:?}");
+    assert_eq!(check["obligations"], json!([]), "{run:?}");
+    assert_eq!(check["all_attributed_goals_proved"], json!(false), "{run:?}");
+
+    // The warning's hypothesis is still read and still reported.
+    assert_eq!(run["memory_model_probe"]["ran"], json!(true), "{run:?}");
+    assert_eq!(
+        run["memory_model_probe"]["hypotheses"][0]["function"],
+        json!("two"),
+        "{run:?}"
+    );
+}
+
+/// The separated control: main passes a distinct local, so the obligation
+/// proves 8 of 8, while the entry hypothesis for two is still printed.
+#[tokio::test]
+async fn a_separated_caller_proves_its_obligation_and_the_hypothesis_remains() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-separated-control.c",
+        json!(["main"]),
+        true,
+    )
+    .await;
+
+    let attempt = &run["wp_attempts"][0];
+    assert_eq!(attempt["proved_goals"], json!(8), "{run:?}");
+    assert_eq!(attempt["total_goals"], json!(8), "{run:?}");
+
+    let check = &attempt["memory_model_check"];
+    assert_eq!(check["obligations_proved"], json!(1), "{run:?}");
+    assert_eq!(check["obligations_unproved"], json!(0), "{run:?}");
+    assert_eq!(check["all_attributed_goals_proved"], json!(true), "{run:?}");
+    assert_eq!(check["obligations"][0]["callee"], json!("two"), "{run:?}");
+    assert_eq!(check["obligations"][0]["property"], json!("two_wp_typed_nocast_requires"), "{run:?}");
+    assert_eq!(check["scope"]["functions"], json!(["main"]), "{run:?}");
+    assert!(check.get("by_callee").is_none(), "{run:?}");
+    assert!(
+        check["remaining_assumed"].as_str().is_some_and(|t| t.contains("stays assumed")),
+        "{run:?}"
+    );
+    assert_eq!(
+        run["memory_model_probe"]["hypotheses"][0]["function"],
+        json!("two"),
+        "{run:?}"
+    );
+}
+
+/// Without the flag the retry carries neither the setting nor the evidence, so
+/// existing receipts keep their shape.
+#[tokio::test]
+async fn an_ordinary_isolated_retry_has_no_memory_model_check() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-hypothesis.c",
+        json!(["two"]),
+        false,
+    )
+    .await;
+    assert!(run.get("memory_model_check").is_none(), "{run:?}");
+    assert!(run["effective_wp_config"].get("check_memory_model").is_none(), "{run:?}");
+    assert!(run["wp_attempts"][0].get("memory_model_check").is_none(), "{run:?}");
+    assert_eq!(run["wp_attempts"][0]["proved_goals"], json!(6), "{run:?}");
+}
+
+/// The socket route cannot take the flag, and refuses it rather than running
+/// an unchecked proof the caller would read as a checked one.
+#[tokio::test]
+async fn the_memory_model_check_is_refused_off_the_isolated_route() {
+    let c_file = workspace_path("tests/fixtures/memory-model-hypothesis.c");
+    let c_file = c_file.to_str().expect("fixture path is utf-8");
+    let client = spawn_mcp_client(c_file).await;
+    let refused = call_tool_json(
+        &client,
+        "run_wp",
+        json!({"functions": ["caller"], "check_memory_model": true}),
+    )
+    .await;
+    let _ = client.cancel().await;
+    let error = refused.expect_err("the socket route must refuse the flag");
+    assert!(error.contains("check_memory_model"), "{error}");
+}
+
+/// A user-written lookalike clause has the model's property id, and with no
+/// hypothesis warning for its callee it must not count as a checked assumption.
+#[tokio::test]
+async fn a_user_written_lookalike_is_not_a_checked_model_assumption() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-lookalike.c",
+        json!(["caller"]),
+        true,
+    )
+    .await;
+    let check = &run["wp_attempts"][0]["memory_model_check"];
+    assert_eq!(check["obligations_total"], json!(0), "{run:?}");
+    assert_eq!(check["unattributed_goals"]["total"], json!(1), "{run:?}");
+    assert_eq!(check["all_attributed_goals_proved"], json!(false), "{run:?}");
+}
+
+#[tokio::test]
+async fn the_memory_model_check_matches_renamed_behaviors_and_numbered_clauses() {
+    let run = memory_model_check_run(
+        "tests/fixtures/memory-model-lookalike.c",
+        json!(["caller_with_collision"]),
+        true,
+    ).await;
+    let check = &run["wp_attempts"][0]["memory_model_check"];
+    assert_eq!(check["unattributed_goals"]["total"], 1, "{check:?}");
+    assert_eq!(check["obligations_total"], 2, "{check:?}");
+    assert_eq!(check["obligations_unproved"], 2, "{check:?}");
+    assert!(check["obligations"].as_array().unwrap().iter().all(|goal| {
+        goal["property"].as_str().is_some_and(|name| name.contains("_wp_typed_nocast_0_requires"))
+    }), "{check:?}");
+}
+
+/// A property filter would drop the obligations, so the opt-in refuses it.
+#[tokio::test]
+async fn the_memory_model_check_is_refused_with_a_prop_filter() {
+    let c_file = workspace_path("tests/fixtures/memory-model-hypothesis.c");
+    let c_file = c_file.to_str().expect("fixture path is utf-8");
+    let client = spawn_mcp_client(c_file).await;
+    let refused = call_tool_json(
+        &client,
+        "run_wp",
+        json!({"provers": ["alt-ergo"], "prop": "@ensures", "check_memory_model": true}),
+    )
+    .await;
+    let _ = client.cancel().await;
+    let error = refused.expect_err("prop must be refused with the check");
+    assert!(error.contains("prop"), "{error}");
+}
+
+/// A recipe profile runs a native vector by name and says whether the run is
+/// evidence for it. The assertions that matter are the ones a settings profile
+/// could not make: an option the server cannot apply makes the run exploratory
+/// unless the recipe lists it with a measurement, a floor and the implicit
+/// all-valid expectation decide the gate separately from reproduction, the
+/// recipe's identity is inside the receipt rather than beside it, and the
+/// vector's own settings reach WP rather than this server's defaults.
+#[tokio::test]
+async fn a_recipe_run_is_evidence_only_when_its_vector_was_applied_and_its_gate_held() {
+    let c_file = tutorial_c("swap-frame.c");
+    let dir = c_file.parent().unwrap().to_str().unwrap().to_string();
+    let client = spawn_mcp_client(c_file.to_str().unwrap()).await;
+
+    fn proof<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        let mut argv = vec![
+            "-wp", "-wp-model", "Typed+cast", "-wp-prover", "alt-ergo", "-wp-timeout", "10",
+            "-wp-fct", "swap",
+        ];
+        argv.extend_from_slice(extra);
+        argv.push("swap-frame.c");
+        argv
+    }
+    let measured = json!([{
+        "tokens": ["-no-warn-unaligned-pointer"],
+        "measured": "swap proves the same goals with and without it"
+    }]);
+    let reload = call_tool_json(
+        &client,
+        "reload_project",
+        json!({
+            "files": [c_file.to_str().unwrap()],
+            "verify_profiles": {
+                "demo": {"root": dir, "runs": [
+                    {"name": "proof", "argv": proof(&[]), "expect": {"min_goals": 1}},
+                    {"name": "unfaithful", "argv": proof(&["-no-warn-unaligned-pointer"])},
+                    {"name": "excused", "argv": proof(&["-no-warn-unaligned-pointer"]),
+                     "inert_omissions": measured},
+                    {"name": "floor", "argv": proof(&[]), "expect": {"min_goals": 9999}},
+                    {"name": "smoke", "argv": ["-wp", "-wp-prover", "z3", "-wp-prover", "none", "-wp-smoke-tests",
+                                               "-wp-fct", "swap", "swap-frame.c"],
+                     "expect": {"unreachable": 0}},
+                    {"name": "smoke-default", "argv": ["-wp", "-wp-smoke-tests",
+                                                       "-wp-fct", "swap", "swap-frame.c"]},
+                    {"name": "smoke-error", "argv": ["-wp", "-wp-smoke-tests",
+                                                     "-wp-fct", "missing_function", "swap-frame.c"]}
+                ]},
+                "settings": {"sources": [c_file.to_str().unwrap()], "functions": ["swap"]}
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reload["verify_profiles_registered"]["names"], json!(["settings"]), "{reload:?}");
+    assert_eq!(reload["verify_profiles_registered"]["recipe_names"], json!(["demo"]), "{reload:?}");
+
+    let run = |name: &str| {
+        let client = &client;
+        let name = name.to_string();
+        async move {
+            call_tool_json(client, "run_wp", json!({"verify_profile": "demo", "run": name}))
+                .await
+                .unwrap()
+        }
+    };
+
+    let faithful = run("proof").await;
+    let recipe = &faithful["recipe"];
+    assert_eq!(recipe["evidence"], true, "{recipe:?}");
+    assert_eq!(recipe["verdict"]["reproduced"], true, "{recipe:?}");
+    assert_eq!(recipe["observed"]["goals"], recipe["observed"]["valid"], "{recipe:?}");
+    assert_eq!(faithful["effective_wp_config"]["model"], "Typed+cast", "the vector's model did not reach WP");
+    assert_eq!(
+        faithful["proof_receipt"]["reported"]["recipe"]["run"], "proof",
+        "the identity must be inside the hashed receipt: {:?}",
+        faithful["proof_receipt"]["reported"]
+    );
+    assert_eq!(
+        faithful["proof_receipt"]["reported"]["recipe"]["argv_digest"],
+        recipe["argv_digest"]
+    );
+
+    let unfaithful = run("unfaithful").await;
+    assert_eq!(unfaithful["recipe"]["verdict"]["reproduced"], false, "{unfaithful:?}");
+    assert_eq!(unfaithful["recipe"]["verdict"]["gate"], true, "the gate holds, the run is still exploratory");
+    assert_eq!(unfaithful["recipe"]["evidence"], false);
+    assert_eq!(unfaithful["recipe"]["unreproduced_options"], json!([["-no-warn-unaligned-pointer"]]));
+
+    let excused = run("excused").await;
+    assert_eq!(excused["recipe"]["evidence"], true, "a measured omission keeps evidence: {excused:?}");
+    assert_eq!(excused["recipe"]["inert_omissions"][0]["measured"], "swap proves the same goals with and without it");
+
+    let floor = run("floor").await;
+    assert_eq!(floor["recipe"]["verdict"]["reproduced"], true);
+    assert_eq!(floor["recipe"]["verdict"]["failures"][0]["code"], "RECIPE_GOALS_BELOW_FLOOR", "{floor:?}");
+    assert_eq!(floor["recipe"]["evidence"], false);
+
+    let smoke = run("smoke").await;
+    assert_eq!(smoke["recipe"]["observed"]["smoke_failed"], 0, "{smoke:?}");
+    assert_eq!(smoke["recipe"]["evidence"], true, "{smoke:?}");
+    assert_eq!(smoke["smoke_probe"]["provers"], "z3,none", "{smoke:?}");
+
+    let native_default = run("smoke-default").await;
+    assert_eq!(native_default["recipe"]["defaults_applied"]["prover"], "native");
+    assert_eq!(native_default["recipe"]["evidence"], true, "{native_default:?}");
+    let command = native_default["smoke_probe"]["command"].as_array().unwrap();
+    assert!(!command.contains(&json!("-wp-prover")), "{command:?}");
+    assert!(!command.contains(&json!("-wp-timeout")), "{command:?}");
+
+    let failed_smoke = run("smoke-error").await;
+    assert_eq!(failed_smoke["smoke_probe"]["ran"], false, "{failed_smoke:?}");
+    assert_eq!(failed_smoke["recipe"]["evidence"], false, "{failed_smoke:?}");
+    assert_eq!(failed_smoke["recipe"]["verdict"]["failures"][0]["code"], "RECIPE_SMOKE_INCOMPLETE");
+    assert!(smoke.get("proof_receipt").is_none(), "a smoke run proves nothing");
+
+    // Refusals change nothing: a second statement of a setting, an unknown
+    // run, and a recipe name where a settings profile is wanted.
+    let error = call_tool_json(
+        &client,
+        "run_wp",
+        json!({"verify_profile": "demo", "run": "proof", "model": "Typed"}),
+    )
+    .await
+    .expect_err("a recipe takes its model from the vector");
+    assert!(format!("{error:?}").contains("cannot be set beside run"), "{error:?}");
+    let error = call_tool_json(&client, "run_wp", json!({"verify_profile": "demo", "run": "nope"}))
+        .await
+        .expect_err("unknown run");
+    assert!(format!("{error:?}").contains("has no run"), "{error:?}");
+    let error = call_tool_json(&client, "run_wp", json!({"verify_profile": "demo", "functions": ["swap"]}))
+        .await
+        .expect_err("a recipe name without run");
+    assert!(format!("{error:?}").contains("recipe profile"), "{error:?}");
+
+    // check reports a refused reload inside its answer instead of failing the
+    // call, so the refusal is read off the payload: incomplete, with the reason.
+    let checked = call_tool_json(&client, "check", json!({"function": "swap", "verify_profile": "demo"}))
+        .await
+        .unwrap();
+    assert_eq!(checked["verdict"], "incomplete", "check does not run recipes");
+    assert!(
+        checked["reload"]["error"].as_str().is_some_and(|e| e.contains("recipe profile")),
+        "{:?}",
+        checked["reload"]
+    );
+}
+
+#[tokio::test]
+async fn recipe_proofs_use_native_provers_and_generate_rte_only_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("recipe.c");
+    std::fs::write(&file, r#"
+/*@ axiomatic Values { logic integer value(integer x); axiom one: value(1) == 1; } */
+/*@ lemma unprovable: \forall integer x; value(x) >= 0; */
+/*@ assigns \nothing; ensures \result == value(1); */
+int external_goal(void) { return 1; }
+/*@ assigns \nothing; ensures \result == 0; */
+int divtest(int x) { int unused = 1 / x; return 0; }
+"#).unwrap();
+    let client = spawn_mcp_client_with_env(file.to_str().unwrap(), &[
+        ("FRAMAC_PROVERS", "not-a-prover"),
+        ("FRAMAC_PAR", "not-a-number"),
+    ]).await;
+    call_tool_json(&client, "reload_project", json!({
+        "files": [file],
+        "verify_profiles": {"native": {"root": dir.path(), "runs": [
+            {"name": "none", "argv": ["-wp", "-wp-fct", "external_goal", "-wp-prover", "none", "recipe.c"]},
+            {"name": "repeated", "argv": ["-wp", "-wp-fct", "external_goal",
+                                         "-wp-prover", "alt-ergo", "-wp-prover", "none", "recipe.c"]},
+            {"name": "no-rte", "argv": ["-wp", "-wp-fct", "divtest", "recipe.c"], "expect": {"min_goals": 4}},
+            {"name": "rte", "argv": ["-wp", "-wp-rte", "-wp-fct", "divtest", "recipe.c"]},
+            {"name": "native-scope", "argv": ["-wp", "-wp-fct", "divtest", "-wp-prop", "unprovable", "recipe.c"]},
+            {"name": "unknown", "argv": ["-wp", "-wp-prover", "no-such-prover", "recipe.c"]}
+        ]}}
+    })).await.unwrap();
+    let run = |name: &str| call_tool_json(&client, "run_wp", json!({"verify_profile": "native", "run": name}));
+
+    let none = run("none").await.unwrap();
+    assert_eq!(none["recipe"]["verdict"]["reproduced"], true, "{none:?}");
+    assert_eq!(none["recipe"]["evidence"], false, "{none:?}");
+    assert!(
+        none["recipe"]["observed"]["valid"].as_u64().unwrap() < none["recipe"]["observed"]["goals"].as_u64().unwrap(),
+        "{none:?}"
+    );
+    let repeated = run("repeated").await.unwrap();
+    assert_eq!(repeated["effective_wp_config"]["provers"]["effective"], json!(["alt-ergo", "none"]));
+    assert_eq!(repeated["recipe"]["evidence"], true, "{repeated:?}");
+
+    let no_rte = run("no-rte").await.unwrap();
+    let rte = run("rte").await.unwrap();
+    assert_eq!(no_rte["effective_wp_config"]["rte"], false);
+    assert_eq!(no_rte["recipe"]["evidence"], true, "{no_rte:?}");
+    assert_eq!(rte["effective_wp_config"]["rte"], true);
+    assert_eq!(rte["recipe"]["evidence"], false, "{rte:?}");
+    let goals = |response: &Value| response["recipe"]["observed"]["goals"].as_u64().unwrap();
+    assert_eq!(goals(&no_rte), 4, "{no_rte:?}");
+    assert_eq!(goals(&rte), goals(&no_rte) + 1, "{rte:?}");
+
+    let native_scope = run("native-scope").await.unwrap();
+    assert_eq!(goals(&native_scope), 0, "{native_scope:?}");
+    assert_eq!(native_scope["recipe"]["evidence"], false, "{native_scope:?}");
+    let unknown = run("unknown").await.unwrap();
+    assert_eq!(unknown["recipe"]["executed"], false, "{unknown:?}");
+    assert_eq!(unknown["recipe"]["unreproduced_options"], json!([["-wp-prover", "no-such-prover"]]));
+    let _ = client.cancel().await;
 }

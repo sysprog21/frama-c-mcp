@@ -505,6 +505,13 @@ pub fn incomplete_digest(incomplete: &serde_json::Value) -> serde_json::Value {
 /// contracts nor the AST digest describe it. Spelled once, because a typo in
 /// any of the comparisons against it fails open.
 pub const ISOLATED_RETRY_NO_AST: &str = "unavailable_isolated_cli_retry";
+/// The outer check can digest the live AST used by its socket stages. Its
+/// isolated WP evidence still has no goal rows or live contract snapshot.
+pub(super) const CHECK_ISOLATED_NO_GOALS: &str = "unavailable_isolated_cli_attempts";
+
+pub(super) fn isolated_receipt_has_no_goals(source: &str) -> bool {
+    matches!(source, ISOLATED_RETRY_NO_AST | CHECK_ISOLATED_NO_GOALS)
+}
 
 /// Why a receipt carries no EVA configuration.
 ///
@@ -741,7 +748,7 @@ impl FramaCMcpServer {
         // session, which that run never saw, so snapshotting it would put a
         // contract in the receipt that is not the one proved. The same reason
         // that path already reports its goals source as unavailable.
-        if goals_status_source == ISOLATED_RETRY_NO_AST {
+        if isolated_receipt_has_no_goals(goals_status_source) {
             return json!(ISOLATED_RETRY_NO_AST);
         }
 
@@ -875,15 +882,10 @@ impl FramaCMcpServer {
         // socket a second time under a sixty-second budget, on the tool agents
         // call most.
         //
-        // The marker above is not a digest, and a nested receipt carrying it is
-        // not an answer this one can reuse. check forwards its caller's
-        // provers, so run_wp routes the run to the isolated CLI retry and
-        // records that its receipt cannot describe an AST. check still can: it
-        // is connected to the project that retry ran beside, and before this
-        // argument existed it printed and digested exactly that. Accepting the
-        // marker here would put it in a field that could have carried a real
-        // digest, and two checks over different programs would then agree on
-        // it.
+        // With CHECK_ISOLATED_NO_GOALS, the outer check can still digest its
+        // loaded socket AST for project and Eva evidence. The nested run_wp
+        // receipt has no batch AST digest, so read the live AST here instead
+        // of giving distinct projects the same availability marker as a digest.
         if let Some(digest) = ast_digest.filter(|digest| *digest != ISOLATED_RETRY_NO_AST) {
             return (json!(digest), serde_json::Value::Null);
         }

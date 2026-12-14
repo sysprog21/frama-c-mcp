@@ -135,7 +135,7 @@ pub fn function_frame(writes: &serde_json::Value) -> Frame {
 ///
 /// Keyed on the loop marker when there is one, so a loop that states assigns
 /// does not suppress the proposal for the loop next to it.
-fn already_annotated(
+pub fn already_annotated(
     annotations: &serde_json::Value,
     kind: &str,
     kinstr_marker: Option<&str>,
@@ -146,8 +146,11 @@ fn already_annotated(
         .flatten()
         .any(|annotation| {
             annotation.get("kind").and_then(|value| value.as_str()) == Some(kind)
-                && annotation.get("kinstr_marker").and_then(|value| value.as_str())
-                    == kinstr_marker
+                && annotation
+                    .get("kinstr_marker")
+                    .and_then(|value| value.as_str())
+                    .map(bare_marker)
+                    == kinstr_marker.map(bare_marker)
         })
 }
 

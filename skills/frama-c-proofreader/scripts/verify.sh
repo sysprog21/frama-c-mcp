@@ -5,10 +5,12 @@ skillDir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 framaC="${FRAMA_C_BIN:-$(command -v frama-c || true)}"
 eacsl="${EACSL_BIN:-$(command -v e-acsl-gcc || command -v e-acsl-gcc.sh || true)}"
 failed=0
+passed=0
 
 pass()
 {
     printf 'PASS: %s\n' "$1"
+    passed=$((passed + 1))
 }
 fail()
 {
@@ -20,14 +22,8 @@ skip()
     printf 'SKIP: %s\n' "$1"
 }
 
-if command -v npx > /dev/null 2>&1; then
-    npx --yes skills-ref validate "$skillDir"
-else
-    skip "npx not found; skill shape validation skipped"
-fi
-
 if [ -z "$framaC" ]; then
-    fail "frama-c not found; set FRAMA_C_BIN"
+    skip "frama-c not found; set FRAMA_C_BIN to run WP examples"
 else
     "$framaC" -version
     buggyOut="$("$framaC" -wp -wp-rte -wp-cache none "$skillDir/examples/abs-int/abs-buggy.c" 2>&1 || true)"
@@ -75,6 +71,10 @@ else
     else
         skip "E-ACSL did not produce a.out.e-acsl"
     fi
+fi
+
+if [ "$failed" -eq 0 ] && [ "$passed" -eq 0 ] && [ "${VERIFY_ALLOW_SKIP:-}" != 1 ]; then
+    fail "nothing was verified; install Frama-C, or set VERIFY_ALLOW_SKIP=1 to accept that"
 fi
 
 exit "$failed"

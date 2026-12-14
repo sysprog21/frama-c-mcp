@@ -15,9 +15,28 @@
 
 use super::*;
 use crate::mcp::server::checkgaps::{
-    PROBE_READ_FROM_RETRY_OUTPUT, PROBE_READ_FROM_SEPARATE_RUN, probe_absent,
+    PROBE_READ_FROM_RETRY_OUTPUT, PROBE_READ_FROM_SEPARATE_RUN, probe_absent, rte_diagnostic_gap,
 };
 use crate::mcp::server::receipt::ISOLATED_RETRY_NO_AST;
+
+const ISOLATED_RETRY_MODE: &str = "isolated-cli-retry";
+
+pub(super) fn is_isolated_wp_run(wp: &serde_json::Value) -> bool {
+    wp.pointer("/frama_c_options/mode").and_then(serde_json::Value::as_str)
+        == Some(ISOLATED_RETRY_MODE)
+}
+
+fn isolated_rte_coverage(enabled: bool, requested: bool, completed: bool) -> serde_json::Value {
+    if completed {
+        crate::mcp::server::rte_coverage(enabled)
+    } else {
+        json!({"pointer_formation": {
+            "enabled": null,
+            "requested": requested,
+            "note": "Pointer-formation coverage is unavailable because no isolated WP attempt completed successfully.",
+        }})
+    }
+}
 
 /// One isolated CLI retry: which files to load, what to prove in them, and
 /// under which provers.
@@ -98,7 +117,13 @@ impl FramaCMcpServer {
         let par = effective_wp_par(params)?;
         // Frama-C spells the CLI values in lower case.
         let cache_mode = effective_wp_cache(params)?.to_ascii_lowercase();
+        let check_memory_model = params.check_memory_model == Some(true);
         for prover in &provers {
+            // A scratch report per attempt, only when the check is asked for, so
+            // an ordinary retry's argv and output are unchanged. Without the
+            // report the obligations' status could only be guessed from a count.
+            let report_dir = if check_memory_model { tempfile::tempdir().ok() } else { None };
+            let report_path = report_dir.as_ref().map(|dir| dir.path().join("wp-report.json"));
             let cmd = isolated_attempt_command(IsolatedAttempt {
                 frama_c_path: &self.frama_c_path,
                 files: &files,
@@ -110,6 +135,8 @@ impl FramaCMcpServer {
                 par,
                 cache_mode: &cache_mode,
                 functions: &functions,
+                check_memory_model,
+                report_path: report_path.as_deref(),
             });
             let command_timeout = Duration::from_secs(u64::from(timeout.unwrap_or(600)) + 30);
             let output = match crate::mcp::proc::output_in_own_group("isolated WP attempt", cmd, command_timeout).await {
@@ -117,7 +144,12 @@ impl FramaCMcpServer {
                     McpError::internal_error(format!("failed to run isolated WP retry: {e}"), None)
                 })?,
                 Err(_) => {
-                    attempts.push(timed_out_attempt(prover, timeout, command_timeout));
+                    let mut attempt = timed_out_attempt(prover, timeout, command_timeout);
+                    if check_memory_model {
+                        let run = CheckedRun { functions: &functions, properties: &HashMap::new(), succeeded: false };
+                        record_attempt_check(&mut attempt, &run, None);
+                    }
+                    attempts.push(attempt);
                     continue;
                 }
             };
@@ -156,7 +188,17 @@ impl FramaCMcpServer {
                 );
             }
             cli_messages.extend(parse_cli_messages(&combined));
-            attempts.push(completed_attempt(prover, &output.status, &combined, timeout));
+            let mut attempt = completed_attempt(prover, &output.status, &combined, timeout);
+            if check_memory_model {
+                let properties = crate::mcp::server::wpclass::memory_model_call_properties(&combined);
+                let run = CheckedRun {
+                    functions: &functions,
+                    properties: &properties,
+                    succeeded: output.status.success(),
+                };
+                record_attempt_check(&mut attempt, &run, report_path.as_deref());
+            }
+            attempts.push(attempt);
         }
         let timeout_triage = attempts
             .iter()
@@ -166,7 +208,17 @@ impl FramaCMcpServer {
                     .then(|| triage.clone())
             })
             .unwrap_or_else(wp_timeout_triage_none);
-
+        let rte_gap = if rte_enabled {
+            let unavailable = complete.is_none().then(|| {
+                "No isolated Frama-C attempt completed successfully; see wp_attempts for exit codes.".into()
+            });
+            rte_diagnostic_gap(
+                cli_messages.iter().filter_map(cli_guaranteed_rte_finding).collect(),
+                unavailable,
+            )
+        } else {
+            None
+        };
         let mut response = json!({
             "wp_attempts": attempts,
             "effective_wp_config": {
@@ -208,10 +260,13 @@ impl FramaCMcpServer {
                 "split_strategy": serde_json::Value::Null,
             },
             "frama_c_options": {
-                "mode": "isolated-cli-retry",
+                "mode": ISOLATED_RETRY_MODE,
                 "files": files,
                 "smoke": smoke,
             },
+            "rte_coverage": isolated_rte_coverage(
+                project_options.pointer_rte(), project_options.pointer_rte_requested, complete.is_some(),
+            ),
             "wp_timeout_triage": timeout_triage,
             "failure_kind": wp_failure_kind_from_tasks(
                 &json!(attempts),
@@ -264,6 +319,18 @@ impl FramaCMcpServer {
         if let Some(steps) = params.steps {
             response["effective_wp_config"]["steps"] = json!(steps);
         }
+        // Only when requested, like steps, so existing receipts keep their
+        // digests. "effective" is what this route passed Frama-C: the flag is
+        // experimental, and passing it says nothing about whether any
+        // hypothesis was checked; memory_model_check beside it says that.
+        if check_memory_model {
+            response["effective_wp_config"]["check_memory_model"] = json!({
+                "requested": true,
+                "effective": true,
+                "flag": "-wp-check-memory-model",
+            });
+            response["frama_c_options"]["check_memory_model"] = json!(true);
+        }
         if smoke {
             // -wp-prop suppresses WP's synthetic smoke goals. Keep the filter
             // on the proof attempts, but measure vacuity separately.
@@ -275,41 +342,56 @@ impl FramaCMcpServer {
                     rte: rte_enabled,
                     model: params.model.as_deref(),
                     functions: &functions,
+                    dead_call: true,
+                    native_defaults: false,
                     run: &response["effective_wp_config"],
                 },
             )
             .await;
         }
         response["messages"] = json!(cli_messages);
-        let receipt = self
-            .proof_receipt(
-                None,
-                ProofReceiptRequest {
-                    tool: "run_wp",
-                    source_files: files,
-                    wp_config: response["effective_wp_config"].clone(),
-                    eva_config: eva_config_absent("tool_does_not_run_eva"),
-                    goals: &[],
-                    stable_scope: None,
-                    goals_status_source: ISOLATED_RETRY_NO_AST,
-                    reported: json!({
-                        "failure_kind": response["failure_kind"].clone(),
-                        "wp_timeout_triage": response["wp_timeout_triage"].clone(),
-                        "wp_attempts": response["wp_attempts"].clone(),
-                    }),
-                    // No goals in an isolated CLI retry payload.
-                    properties: &HashMap::new(),
-
-                    // The isolated retry proves the files on disk in its own
-                    // processes and never asks this server's Frama-C for
-                    // anything, so there is no print in hand to share.
-                    ast_source: None,
-                    ast_digest: None,
-                },
-            )
-            .await;
-        response["proof_receipt"] = receipt;
+        if let Some(gap) = rte_gap {
+            response["rte_diagnostic_gap"] = gap;
+        }
+        response["proof_receipt"] = self.isolated_wp_receipt(files, &response).await;
         Ok(json_result(response))
+    }
+
+    async fn isolated_wp_receipt(
+        &self,
+        files: Vec<String>,
+        response: &serde_json::Value,
+    ) -> serde_json::Value {
+        let mut reported = json!({
+            "failure_kind": response["failure_kind"].clone(),
+            "wp_timeout_triage": response["wp_timeout_triage"].clone(),
+            "wp_attempts": response["wp_attempts"].clone(),
+        });
+        if let Some(gap) = response.get("rte_diagnostic_gap") {
+            reported["rte_diagnostic_gap"] = gap.clone();
+        }
+        self.proof_receipt(
+            None,
+            ProofReceiptRequest {
+                tool: "run_wp",
+                source_files: files,
+                wp_config: response["effective_wp_config"].clone(),
+                eva_config: eva_config_absent("tool_does_not_run_eva"),
+                goals: &[],
+                stable_scope: None,
+                goals_status_source: ISOLATED_RETRY_NO_AST,
+                reported,
+                // No goals in an isolated CLI retry payload.
+                properties: &HashMap::new(),
+
+                // The isolated retry proves the files on disk in its own
+                // processes and never asks this server's Frama-C for
+                // anything, so there is no print in hand to share.
+                ast_source: None,
+                ast_digest: None,
+            },
+        )
+        .await
     }
 }
 
@@ -389,6 +471,158 @@ struct IsolatedAttempt<'a> {
     par: Option<u32>,
     cache_mode: &'a str,
     functions: &'a [String],
+    check_memory_model: bool,
+
+    /// Where this attempt's -wp-report-json goes, when per-goal status is
+    /// wanted.
+    report_path: Option<&'a std::path::Path>,
+}
+
+/// Refuse the experimental memory-model check anywhere it cannot run.
+///
+/// The socket route configures a live WP instance, and setting this option
+/// there would change what every later request in the session proves, so it
+/// is not offered. Silently ignoring the request would be worse: the caller
+/// would read an unchecked proof as a checked one.
+pub fn refuse_memory_model_check_off_the_isolated_route(
+    params: &RunWpParams,
+) -> Result<(), McpError> {
+    if params.check_memory_model == Some(true) && params.prop.is_some() {
+        return Err(McpError::invalid_params(
+            "check_memory_model cannot be combined with prop: a property filter drops the \
+             call-site obligations, so the run could not say whether they were checked."
+                .to_string(),
+            None,
+        ));
+    }
+    if params.check_memory_model == Some(true) && params.provers.is_none() {
+        return Err(McpError::invalid_params(
+            "check_memory_model needs the isolated CLI retry: pass provers (for example \
+             [\"alt-ergo\"]). The socket route does not support it, and ignoring it would \
+             report an unchecked proof as a checked one."
+                .to_string(),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// What one attempt ran, for judging its report.
+struct CheckedRun<'a> {
+    /// The names passed to -wp-fct; empty proves the whole program.
+    functions: &'a [String],
+    /// Generated property names matched to the callee named in WP's warning.
+    properties: &'a HashMap<String, String>,
+    /// Whether the process exited 0.
+    succeeded: bool,
+}
+
+/// Attach the bounded evidence to the attempt row, which the receipt binds.
+fn record_attempt_check(
+    attempt: &mut serde_json::Value,
+    run: &CheckedRun<'_>,
+    report_path: Option<&std::path::Path>,
+) {
+    let report = report_path.and_then(read_json_file);
+    let goals = report.as_ref().and_then(wp_report_goals);
+    attempt["memory_model_check"] = memory_model_obligation_check(run, goals);
+}
+
+/// The goals in a -wp-report-json report, as the fields this module reads.
+/// None when the report is not the array WP writes.
+fn wp_report_goals(report: &serde_json::Value) -> Option<&[serde_json::Value]> {
+    let goals = report.as_array()?;
+    goals.iter().all(|entry| {
+        entry["goal"].is_string()
+            && entry["property"].is_string()
+            && entry["passed"].is_boolean()
+            && entry["verdict"].is_string()
+    }).then_some(goals)
+}
+
+/// What a -wp-check-memory-model attempt established, from its real goals.
+///
+/// A hypothesis counts as checked only through a goal the report holds for it,
+/// with the status WP gave it. The flag having been passed is never evidence.
+///
+/// A report property must match the callee and exact generated behavior
+/// printed by WP, including a numeric suffix when a user defined a behavior
+/// of the same name. Numbered requires clauses may share a behavior.
+///
+/// "complete" means the report was read and the process exited zero.
+/// Only "all_attributed_goals_proved" requires actual obligation goals.
+fn memory_model_obligation_check(
+    run: &CheckedRun<'_>,
+    goals: Option<&[serde_json::Value]>,
+) -> serde_json::Value {
+    // Bounded because this goes in a payload; totals sit beside the samples.
+    const SAMPLE: usize = 16;
+    let scope = json!({
+        "functions": run.functions.iter().take(SAMPLE).collect::<Vec<_>>(),
+        "function_count": run.functions.len(),
+        "whole_program": run.functions.is_empty(),
+    });
+    let Some(goals) = goals else {
+        return json!({
+            "report_available": false,
+            "process_succeeded": run.succeeded,
+            "complete": false,
+            "scope": scope,
+            "obligations": [],
+            "obligations_total": 0,
+            "obligations_proved": 0,
+            "obligations_unproved": 0,
+            "obligations_truncated": false,
+            "unattributed_goals": {"total": 0, "unproved": 0},
+            "all_attributed_goals_proved": false,
+            "remaining_assumed": "No readable per-goal report was produced, so no hypothesis is reported as checked.",
+        });
+    };
+    let mut obligations = Vec::new();
+    let (mut unattributed, mut unattributed_unproved) = (0usize, 0usize);
+    for goal in goals.iter().filter(|goal| goal["smoke"] != true) {
+        let property = goal["property"].as_str().unwrap_or_default();
+        let base = property.rsplit_once('_')
+            .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or(property, |(prefix, _)| prefix);
+        let Some(callee) = run.properties.get(base) else {
+            if base.contains("_wp_") && base.ends_with("_requires") {
+                unattributed += 1;
+                unattributed_unproved += usize::from(goal["passed"] != true);
+            }
+            continue;
+        };
+        obligations.push(json!({
+            "goal": goal["goal"],
+            "property": property,
+            "caller": goal["function"],
+            "callee": callee,
+            "verdict": goal["verdict"],
+            "proved": goal["passed"],
+            "file": goal["file"],
+            "line": goal["line"],
+        }));
+    }
+    let total = obligations.len();
+    let proved = obligations.iter().filter(|o| o["proved"] == true).count();
+    let unproved = total - proved;
+    // Unproved first, since they are the finding.
+    obligations.sort_by_key(|o| o["proved"] == true);
+    obligations.truncate(SAMPLE);
+    json!({
+        "report_available": true,
+        "process_succeeded": run.succeeded,
+        "complete": run.succeeded,
+        "scope": scope,
+        "obligations": obligations,
+        "obligations_total": total,
+        "obligations_proved": proved,
+        "obligations_unproved": unproved,
+        "obligations_truncated": total > SAMPLE,
+        "unattributed_goals": {"total": unattributed, "unproved": unattributed_unproved},
+        "all_attributed_goals_proved": run.succeeded && total > 0 && unproved == 0 && unattributed == 0,
+        "remaining_assumed": "Only call sites inside this scope were checked. The entry hypothesis of every function proved here, and every call from outside the scope, stays assumed; memory_model_probe lists them and still applies.",
+    })
 }
 
 /// The wp_attempts row for an attempt whose process finished, read off its
@@ -465,6 +699,8 @@ fn isolated_attempt_command(attempt: IsolatedAttempt<'_>) -> tokio::process::Com
         par,
         cache_mode,
         functions,
+        check_memory_model,
+        report_path,
     } = attempt;
     let mut cmd = tokio::process::Command::new(frama_c_path);
     cmd.args(project_cli_args(project_options));
@@ -490,7 +726,7 @@ fn isolated_attempt_command(attempt: IsolatedAttempt<'_>) -> tokio::process::Com
         cmd.arg("-wp-steps").arg(steps.to_string());
     }
     if let Some(prop) = &params.prop {
-        cmd.arg("-wp-prop").arg(prop);
+        cmd.arg(format!("-wp-prop={prop}"));
     }
 
     // This path bypasses apply_wp_config entirely, so the cache mode has to be
@@ -499,6 +735,12 @@ fn isolated_attempt_command(attempt: IsolatedAttempt<'_>) -> tokio::process::Com
     cmd.arg("-wp-cache").arg(cache_mode);
     if !functions.is_empty() {
         cmd.arg("-wp-fct").arg(functions.join(","));
+    }
+    if check_memory_model {
+        cmd.arg("-wp-check-memory-model");
+    }
+    if let Some(path) = report_path {
+        cmd.arg("-wp-report-json").arg(path);
     }
     cmd
 }
@@ -584,6 +826,20 @@ pub fn parse_cli_messages(text: &str) -> Vec<serde_json::Value> {
         messages.push(message);
     }
     messages
+}
+
+// Batch Frama-C 32.1 and 33.0 print this as an RTE warning without a
+// function name. The stdio fixture pins the text on the live retry path.
+fn cli_guaranteed_rte_finding(message: &serde_json::Value) -> Option<serde_json::Value> {
+    if message["plugin"] != "rte" || message["kind"] != "WARNING" {
+        return None;
+    }
+    let assertion = message["message"].as_str()?.strip_prefix("guaranteed RTE: assert ")?;
+    Some(json!({
+        "function": null,
+        "predicate": assertion.trim_end_matches(';'),
+        "source": message["source"],
+    }))
 }
 
 /// WP's smoke-test results in a batch run's output.
@@ -947,6 +1203,15 @@ pub struct SmokeProbeRequest<'a> {
     pub model: Option<&'a str>,
     pub functions: &'a [String],
 
+    /// Whether WP also generates smoke goals for calls that cannot return.
+    /// True is WP's default and what every caller but a recipe run wants; false
+    /// passes -wp-no-smoke-dead-call, which a native gate may use to leave out
+    /// the dead-call goals so that only unreachable code is counted.
+    pub dead_call: bool,
+
+    /// Recipe probes inherit WP's own defaults for omitted options.
+    pub native_defaults: bool,
+
     /// The proof run's effective_wp_config, which the probe reads its provers,
     /// timeout and parallelism off.
     pub run: &'a serde_json::Value,
@@ -956,9 +1221,9 @@ pub struct SmokeProbeRequest<'a> {
 ///
 /// A separate process for the reason the memory-model probe below gives, plus
 /// one of its own: setting -wp-smoke-tests on the main instance would add
-/// smoke goals to any other run there for as long as it stayed set. Cache off,
-/// because a replayed smoke verdict says nothing about the program this run
-/// holds.
+/// smoke goals to any other run there for as long as it stayed set. Ordinary
+/// probes disable the cache to get a fresh verdict. Recipes inherit native
+/// WP settings wherever their vector is silent.
 pub async fn run_wp_smoke_probe(
     frama_c_path: &str,
     probe: SmokeProbeRequest<'_>,
@@ -969,6 +1234,8 @@ pub async fn run_wp_smoke_probe(
         rte,
         model,
         functions,
+        dead_call,
+        native_defaults,
         run,
     } = probe;
 
@@ -990,7 +1257,7 @@ pub async fn run_wp_smoke_probe(
                 .join(",")
         })
         .filter(|provers| !provers.is_empty())
-        .unwrap_or_else(|| default_wp_provers().to_string());
+        .or_else(|| (!native_defaults).then(default_wp_provers));
     let timeout = run
         .pointer("/timeout_seconds/effective")
         .and_then(serde_json::Value::as_u64);
@@ -1008,16 +1275,19 @@ pub async fn run_wp_smoke_probe(
     if let Some(path) = &report_path {
         args.extend(["-wp-report-json".to_string(), path.display().to_string()]);
     }
-    args.extend([
-        "-wp".to_string(),
-        "-wp-smoke-tests".to_string(),
-        "-wp-cache".to_string(),
-        "none".to_string(),
-        "-wp-prover".to_string(),
-        provers.clone(),
-        "-wp-timeout".to_string(),
-        timeout.unwrap_or(10).to_string(),
-    ]);
+    args.extend(["-wp".to_string(), "-wp-smoke-tests".to_string()]);
+    if !native_defaults {
+        args.extend(["-wp-cache".to_string(), "none".to_string()]);
+    }
+    if let Some(provers) = &provers {
+        args.extend(["-wp-prover".to_string(), provers.clone()]);
+    }
+    if let Some(timeout) = timeout.or_else(|| (!native_defaults).then_some(10)) {
+        args.extend(["-wp-timeout".to_string(), timeout.to_string()]);
+    }
+    if !dead_call {
+        args.push("-wp-no-smoke-dead-call".to_string());
+    }
     if let Some(par) = par {
         args.extend(["-wp-par".to_string(), par.to_string()]);
     }
@@ -1135,7 +1405,7 @@ pub async fn run_wp_memory_model_probe(
         args.extend(["-wp-fct".to_string(), function.clone()]);
     }
     if let Some(prop) = prop {
-        args.extend(["-wp-prop".to_string(), prop.to_string()]);
+        args.push(format!("-wp-prop={prop}"));
     }
 
     let mut cmd = tokio::process::Command::new(frama_c_path);

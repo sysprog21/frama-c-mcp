@@ -11,6 +11,7 @@ use frama_c_mcp::mcp::server::verdicts::{goal_needs_failure_classification, prop
 // the same reason this file came out of tests/unit/server.rs.
 use frama_c_mcp::mcp::server::wpcli::parse_smoke_output;
 use frama_c_mcp::mcp::server::checkgaps::{
+    allocation_clause_gaps,
     check_blocked_reason,
     check_incomplete_items,
     check_variants_summary,
@@ -606,6 +607,66 @@ fn a_drained_wp_run_is_not_a_gap() {
     assert!(items.is_empty(), "{items:?}");
 }
 
+#[test]
+fn check_distinguishes_failed_and_completed_isolated_wp_processes() {
+    let failed = json!({"success": false, "exit_code": 1, "proved_goals": 6, "total_goals": 6});
+    let timed_out = json!({"success": false, "exit_code": null});
+    let missing_counts = json!({"success": true, "exit_code": 0, "proved_goals": null, "total_goals": null});
+    for (attempts, code) in [
+        (json!([failed, timed_out]), "WP_NOT_RUN"),
+        (json!([failed, missing_counts]), "WP_ISOLATED_GOALS_UNAVAILABLE"),
+    ] {
+        let items = check_incomplete_items(
+            Some(true),
+            &json!({"ok": true}),
+            &json!({"ok": true}),
+            &json!([{"kind": "lemma", "status": "unknown", "property": "#p1"}]),
+            &json!({"frama_c_options": {"mode": "isolated-cli-retry"}, "wp_attempts": attempts}),
+            &serde_json::Value::Null,
+            WantedAnalyses::BOTH,
+        );
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["code"], code, "{items:?}");
+        if code == "WP_ISOLATED_GOALS_UNAVAILABLE" {
+            assert_eq!(items[0]["failed_attempts"], 1);
+            assert_eq!(items[0]["attempt_counts"].as_array().unwrap().len(), 1);
+            assert!(items[0]["attempt_counts"][0]["open_goals"].is_null());
+        }
+    }
+}
+
+#[test]
+fn an_isolated_check_recommends_socket_wp_with_the_proof_settings() {
+    let wp = json!({
+        "frama_c_options": {"mode": "isolated-cli-retry"},
+        "effective_wp_config": {
+            "functions": ["f"],
+            "model": "Typed+cast",
+            "provers": {"requested": ["qed"]},
+            "prop": {"requested": "@ensures"},
+            "timeout_seconds": {"effective": 5},
+            "parallel": {"effective": 2},
+            "steps": 10,
+            "smoke": {"effective": true},
+        }
+    });
+    let next = check_next_call(NextCallInputs {
+        backend_diagnosis: &serde_json::Value::Null,
+        anomaly_left_goals_unjudged: false,
+        eva_alarms: &serde_json::Value::Null,
+        wp: &wp,
+        wp_goals: &serde_json::Value::Null,
+        incomplete: &[],
+        wanted: WantedAnalyses::BOTH,
+        function: Some("f"),
+    });
+    assert_eq!(next["tool"], "run_wp");
+    assert_eq!(next["args"], json!({
+        "functions": ["f"], "model": "Typed+cast", "prop": "@ensures",
+        "timeout": 5, "par": 2, "steps": 10, "smoke": true,
+    }));
+}
+
 /// EVA swallows its own abort. "Eva not started because globals initialization
 /// is not computable" leaves the compute request successful and the alarm list
 /// empty, which reads as a clean run unless the state is looked at.
@@ -1039,6 +1100,122 @@ fn sequent_renders_without_hypotheses() {
     let sequent = render_sequent(&json!({"hypotheses": [], "goal": "\\true"}));
     assert!(sequent.contains("goal  \\true"), "{sequent}");
     assert!(sequent.contains("---"), "{sequent}");
+}
+
+/// One failing VC as getVcDetails shapes it, plus its goal, run through the
+/// same fold get_wp_goals applies. `names` is the clause's property_names:
+/// empty for a clause the source never named.
+fn enriched_vc(names: &[&str], status: &str, goal_formula: serde_json::Value) -> serde_json::Value {
+    let mut vcs = vec![json!({
+        "wpo_id": "wpo_1",
+        "goal": goal_formula,
+        "hypotheses": [{"kind": "type", "formula": "(is_sint32 x_0)"}],
+        "clause": {
+            "kind": "ensures",
+            "property_names": names,
+            "behavior": "default!",
+            "loc": {"line": 3}
+        },
+    })];
+    let mut goal = json!({
+        "wpo_id": "wpo_1",
+        "status": status,
+        "normalized_status": status,
+        "source_location": {"line": 3},
+    });
+
+    // As the caller leaves it: classified before the fold, which only copies.
+    if goal_needs_failure_classification(&goal) {
+        goal["failure_classification"] =
+            frama_c_mcp::mcp::server::wpclass::goal_classification_with_own_advice(
+                &goal,
+                Some("f"),
+            );
+    }
+    let goals = std::collections::HashMap::from([("wpo_1".to_string(), goal)]);
+    analysis::enrich_vcs_with_goals(&mut vcs, None, "f", &goals);
+    vcs.remove(0)
+}
+
+/// A named failing clause is reported by its ACSL name, an unnamed one by its
+/// kind and line, and an unknown is not read as a timeout. The sequent is
+/// there, so the next step is to read it, and what a missing fact is called is
+/// pinned: a hypothesis, never a diagnosis.
+#[test]
+fn triage_names_the_clause_and_reads_unknown_as_unknown() {
+    let named = enriched_vc(&["named_post"], "unknown", json!("x_0<y_0"));
+    let triage = &named["triage"];
+    assert_eq!(triage["clause"]["kind"], "ensures", "{named}");
+    assert_eq!(triage["clause"]["name"], "named_post", "{named}");
+    assert_eq!(triage["clause"]["line"], 3, "{named}");
+    assert!(
+        triage.get("locate").is_none(),
+        "a named clause needs no locator: {named}"
+    );
+    assert_eq!(triage["status"], "unknown", "{named}");
+    assert_eq!(triage["sequent_available"], true, "{named}");
+    assert_eq!(triage["next"], "read_sequent", "{named}");
+
+    // The fields detail mode already carried are untouched, and the
+    // classification is the existing one rather than a second opinion.
+    assert!(
+        named["sequent"].as_str().unwrap().contains("goal  x_0<y_0"),
+        "{named}"
+    );
+    assert_eq!(named["related_acsl_clause"]["kind"], "ensures", "{named}");
+    assert_eq!(named["source_location"]["line"], 3, "{named}");
+    assert_eq!(
+        named["failure_classification"]["category"], "prover_unknown",
+        "{named}"
+    );
+
+    let unnamed = enriched_vc(&[], "timeout", json!("x_0<y_0"));
+    let triage = &unnamed["triage"];
+    assert!(triage["clause"]["name"].is_null(), "{unnamed}");
+    assert_eq!(triage["locate"], "kind_and_line", "{unnamed}");
+    assert_eq!(triage["status"], "timeout", "{unnamed}");
+    assert_eq!(
+        unnamed["failure_classification"]["failure_kind"], "prover_timeout",
+        "{unnamed}"
+    );
+}
+
+/// Statuses other than timeout/unknown/failed are reported exactly as the goal
+/// carries them, not folded into unknown.
+#[test]
+fn triage_status_is_the_normalized_status_verbatim() {
+    for status in ["invalid", "cancelled", "vacuous_valid", "stepout"] {
+        let vc = enriched_vc(&["named_post"], status, json!("x_0<y_0"));
+        assert_eq!(vc["triage"]["status"], status, "{vc}");
+    }
+}
+
+/// With no goal formula there is no sequent to read, so `next` points at the
+/// printed VC or the annotation, and a failure keeps its own status.
+#[test]
+fn triage_gives_a_fallback_when_the_sequent_is_unavailable() {
+    let vc = enriched_vc(&["named_post"], "failed", json!(null));
+    let triage = &vc["triage"];
+    assert_eq!(triage["sequent_available"], false, "{vc}");
+    assert_eq!(triage["status"], "failed", "{vc}");
+    assert_eq!(triage["next"], "read_wp_print_or_annotation", "{vc}");
+    // Static guidance: no call that could drop scope or loop on itself.
+    assert!(
+        triage.get("next_step").is_none() && triage["next"].is_string(),
+        "{vc}"
+    );
+
+    // A blank formula is unavailable too, not an empty sequent.
+    let blank = enriched_vc(&["named_post"], "unknown", json!("  "));
+    assert_eq!(blank["triage"]["sequent_available"], false, "{blank}");
+}
+
+/// A proved VC pays nothing for any of this.
+#[test]
+fn triage_is_absent_on_a_proved_vc() {
+    let vc = enriched_vc(&["named_post"], "valid", json!("x_0<y_0"));
+    assert!(vc.get("triage").is_none(), "{vc}");
+    assert!(vc.get("failure_classification").is_none(), "{vc}");
 }
 
 /// `getProvers` answers `Name:Version` on 33.0, so a requested `alt-ergo` has
@@ -1586,6 +1763,7 @@ fn a_crashed_backend_outranks_the_goal_it_left_unjudged() {
             backend_diagnosis: &diagnosis,
             anomaly_left_goals_unjudged: unjudged,
             eva_alarms: &alarms,
+            wp: &serde_json::Value::Null,
             wp_goals: &goals,
             incomplete: &[],
             wanted: WantedAnalyses::BOTH,
@@ -1614,6 +1792,7 @@ fn the_fallback_separates_a_clean_run_from_a_blocked_one() {
             backend_diagnosis: &json!({}),
             anomaly_left_goals_unjudged: false,
             eva_alarms: &empty,
+            wp: &serde_json::Value::Null,
             wp_goals: &empty,
             incomplete,
             wanted: WantedAnalyses::BOTH,
@@ -1634,6 +1813,7 @@ fn the_fallback_separates_a_clean_run_from_a_blocked_one() {
         backend_diagnosis: &json!({}),
         anomaly_left_goals_unjudged: false,
         eva_alarms: &empty,
+        wp: &serde_json::Value::Null,
         wp_goals: &empty,
         incomplete: &[],
         wanted: WantedAnalyses { eva: true, wp: false },
@@ -2151,6 +2331,147 @@ fn wp_message_gaps_classify_and_collapse_repeats() {
     assert!(weakening_model_selectors(None).is_empty());
 }
 
+/// The bit-field and allocation messages, verbatim as WP printed them.
+///
+/// The bit-field text is 34.0 beta's, from tests/fixtures/wp-bitfield.c; 32.1
+/// and 33.0 print nothing for it, so the first case is a 34-only finding. The
+/// allocation texts are 33.0's (and 34's, which repeats them) and the two
+/// clause wordings are 34.0 beta's, from wp-alloc-model.c and wp-alloc-custom.c.
+#[test]
+fn wp_message_gaps_take_the_measured_bitfield_and_allocation_texts() {
+    let message = |text: &str| {
+        json!({"plugin": "wp", "kind": "WARNING", "message": text,
+               "source": {"base": "f.c", "line": 1}})
+    };
+    let bitfield = wp_message_gaps(
+        &[message("Accessing bitfields with Typed model might be unsound.\nPlease refer to WP manual.")],
+        Some("Typed"),
+    );
+    assert_eq!(bitfield.len(), 1, "{bitfield:?}");
+    assert_eq!(bitfield[0]["code"], "WP_UNSOUND_ENCODING");
+
+    for text in [
+        "Allocation, initialization and danglingness not yet implemented\n(\\freeable(p))",
+        "Unsupported allocates/frees clause",
+        "Unsupported frees/allocates clause (skipped)",
+    ] {
+        let gaps = wp_message_gaps(&[message(text)], Some("Typed"));
+        assert_eq!(gaps.len(), 1, "{text}: {gaps:?}");
+        assert_eq!(gaps[0]["code"], "WP_ALLOCATION_UNMODELED", "{text}");
+    }
+
+    // Different features that share a phrase, and the same text from another
+    // plugin, are not this finding.
+    for (plugin, text) in [
+        ("wp", "\\aligned not yet implemented"),
+        ("wp", "Unsupported feature elsewhere"),
+        ("kernel", "Unsupported allocates/frees clause"),
+    ] {
+        let other = json!({"plugin": plugin, "kind": "WARNING", "message": text});
+        assert!(wp_message_gaps(&[other], Some("Typed")).is_empty(), "{plugin}: {text}");
+    }
+    assert!(!gap_guidance(incomplete_code::WP_ALLOCATION_UNMODELED).is_null());
+}
+
+/// Recorded `frama-c -wp -wp-model Typed` output of each diagnostic fixture on
+/// each version measured here, replayed through the CLI message reader and the
+/// classifier. These are the logs the fixtures' header comments describe.
+///
+/// Exercise the batch evidence from Frama-C 32.1, 33.0 and 34.0 beta.
+/// The live MCP fixture exercises the supported 33.0 socket path.
+#[test]
+fn recorded_cli_logs_classify_per_frama_c_version() {
+    let codes = |log: &str| -> Vec<(String, String)> {
+        let messages = frama_c_mcp::mcp::server::wpcli::parse_cli_messages(log);
+        wp_message_gaps(&messages, Some("Typed"))
+            .iter()
+            .map(|gap| {
+                (
+                    gap["code"].as_str().unwrap_or_default().to_string(),
+                    gap["reason"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    };
+    let only = |found: &[(String, String)], code: &str| {
+        found.iter().filter(|(c, _)| c == code).count()
+    };
+
+    // The clean control reports nothing on all three versions.
+    for log in [
+        include_str!("../fixtures/wp-diagnostics/clean-control.32.1.txt"),
+        include_str!("../fixtures/wp-diagnostics/clean-control.33.0.txt"),
+        include_str!("../fixtures/wp-diagnostics/clean-control.34.0-beta.txt"),
+    ] {
+        assert!(codes(log).is_empty(), "{:?}", codes(log));
+    }
+
+    // Bit-field: silent on 33.0, the 34.0 beta warning classifies.
+    assert!(codes(include_str!("../fixtures/wp-diagnostics/bitfield.32.1.txt")).is_empty());
+    assert!(codes(include_str!("../fixtures/wp-diagnostics/bitfield.33.0.txt")).is_empty());
+    let bitfield = codes(include_str!("../fixtures/wp-diagnostics/bitfield.34.0-beta.txt"));
+    assert_eq!(bitfield.len(), 1, "{bitfield:?}");
+    assert_eq!(bitfield[0].0, "WP_UNSOUND_ENCODING");
+    assert!(bitfield[0].1.contains("bitfields"), "{bitfield:?}");
+
+    // Allocation predicates: both versions print the not-yet-implemented
+    // text, and only 34.0 beta adds clause texts.
+    let model32 = codes(include_str!("../fixtures/wp-diagnostics/alloc-model.32.1.txt"));
+    assert!(!model32.is_empty(), "{model32:?}");
+    assert_eq!(model32.len(), only(&model32, "WP_ALLOCATION_UNMODELED"), "{model32:?}");
+    let model33 = codes(include_str!("../fixtures/wp-diagnostics/alloc-model.33.0.txt"));
+    assert_eq!(model33.len(), only(&model33, "WP_ALLOCATION_UNMODELED"), "{model33:?}");
+    assert!(!model33.is_empty(), "{model33:?}");
+    assert!(model33.iter().all(|(_, reason)| !reason.contains("clause")), "{model33:?}");
+    let model34 = codes(include_str!("../fixtures/wp-diagnostics/alloc-model.34.0-beta.txt"));
+    assert_eq!(model34.len(), only(&model34, "WP_ALLOCATION_UNMODELED"), "{model34:?}");
+    assert!(model34.iter().any(|(_, reason)| reason.contains("clause")), "{model34:?}");
+
+    // Explicit custom clauses: silent on 33.0, so the messages alone find
+    // nothing there (allocation_clause_gaps covers that from the property
+    // table); named by 34.0 beta.
+    assert!(codes(include_str!("../fixtures/wp-diagnostics/alloc-custom.32.1.txt")).is_empty());
+    assert!(codes(include_str!("../fixtures/wp-diagnostics/alloc-custom.33.0.txt")).is_empty());
+    let custom34 = codes(include_str!("../fixtures/wp-diagnostics/alloc-custom.34.0-beta.txt"));
+    assert_eq!(custom34.len(), 1, "{custom34:?}");
+    assert_eq!(custom34[0].0, "WP_ALLOCATION_UNMODELED");
+    assert!(custom34[0].1.contains("clause"), "{custom34:?}");
+}
+
+/// The structural entry for an allocates/frees clause WP printed nothing for.
+///
+/// Rows are as Frama-C 33.0's kernel.properties.fetchStatus returned them for
+/// wp-alloc-custom.c: a frees clause shares kind "allocates", the libc carries
+/// its own, and a defined function without a clause has none.
+#[test]
+fn allocation_clause_gaps_read_the_property_table_and_stay_scoped() {
+    let row = |descr: &str, kind: &str, scope: &str, libc: bool| {
+        json!({"kind": kind, "descr": descr, "scope": scope, "status": "considered_valid",
+               "from_libc": libc, "source": {"base": "wp-alloc-custom.c", "line": 9}})
+    };
+    let table = [
+        row("allocates \\result;", "allocates", "#F24", false),
+        row("frees p;", "allocates", "#F30", false),
+        row("assigns \\nothing;", "assigns", "#F33", false),
+        row("allocates \\result;", "allocates", "#F99", true),
+        row("allocates \\nothing;", "allocates", "#F66", false),
+    ];
+
+    let all = allocation_clause_gaps(&table, None);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["code"], "WP_ALLOCATION_UNMODELED");
+    assert_eq!(all[0]["evidence"], "property_table");
+    // The libc row and the assigns row are not counted.
+    assert_eq!(all[0]["clause_count"], json!(3), "{all:?}");
+
+    let scoped = allocation_clause_gaps(&table, Some(&["#F30"]));
+    assert_eq!(scoped[0]["clause_count"], json!(1), "{scoped:?}");
+    assert!(allocation_clause_gaps(&table, Some(&["#F33"])).is_empty());
+
+    let caller = allocation_clause_gaps(&table, Some(&["#F24", "#F30", "#F33"]));
+    assert_eq!(caller[0]["clause_count"], json!(2), "{caller:?}");
+}
+
 /// WP's smoke-test output as the probe reads it, and the gaps built from it.
 ///
 /// The text is Frama-C 33.0's, measured on a function whose requires is
@@ -2379,6 +2700,7 @@ fn a_program_that_creates_threads_is_a_gap() {
         backend_diagnosis: &json!({}),
         anomaly_left_goals_unjudged: false,
         eva_alarms: &json!([]),
+        wp: &serde_json::Value::Null,
         wp_goals: &json!([]),
         incomplete: &incomplete,
         wanted: WantedAnalyses::BOTH,
@@ -2391,6 +2713,7 @@ fn a_program_that_creates_threads_is_a_gap() {
         backend_diagnosis: &json!({}),
         anomaly_left_goals_unjudged: false,
         eva_alarms: &json!([]),
+        wp: &serde_json::Value::Null,
         wp_goals: &json!([]),
         incomplete: &incomplete,
         wanted: WantedAnalyses { eva: false, wp: true },
@@ -2649,11 +2972,11 @@ fn a_wp_only_run_still_reports_assumed_axioms() {
         {"kind": "assert", "descr": "assert rte,mem_access", "status": "unknown", "property": "#p2"},
         {"kind": "ensures", "descr": "ensures", "status": "valid", "property": "#p3"},
     ]);
-    let gaps = unreviewed_assumption_gaps(&table, &json!([]));
+    let gaps = unreviewed_assumption_gaps(&table, &json!([]), true);
     assert_eq!(gaps.len(), 1, "{gaps:?}");
     assert_eq!(gaps[0]["code"], "ASSUMED_VALID");
     assert_eq!(gaps[0]["property"], "#p1");
-    assert!(unreviewed_assumption_gaps(&json!(null), &json!([])).is_empty());
+    assert!(unreviewed_assumption_gaps(&json!(null), &json!([]), true).is_empty());
 }
 
 /// A WP-only run reads the rest of what the table says WP will not revisit: a
@@ -2669,7 +2992,7 @@ fn a_wp_only_run_reports_disproved_inconsistent_and_unproved_lemma_rows() {
         {"kind": "lemma", "descr": "lemma ok", "status": "valid", "property": "#p4"},
         {"kind": "ensures", "descr": "ensures", "status": "valid", "property": "#p5"},
     ]);
-    let gaps = unreviewed_assumption_gaps(&table, &json!([]));
+    let gaps = unreviewed_assumption_gaps(&table, &json!([]), true);
     let codes: Vec<_> = gaps.iter().map(|gap| gap["code"].as_str().unwrap()).collect();
     assert_eq!(codes, ["PROPERTY_DISPROVED", "PROPERTY_INCONSISTENT", "LEMMA_NOT_PROVED"], "{gaps:?}");
 }

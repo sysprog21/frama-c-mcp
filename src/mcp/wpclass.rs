@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use serde_json::json;
 
+use crate::mcp::server::bare_marker;
 use crate::state::sha256_hex;
 
 pub fn classify_wp_goal(goal: &serde_json::Value) -> (String, Option<String>) {
@@ -26,6 +29,11 @@ pub fn classify_wp_goal(goal: &serde_json::Value) -> (String, Option<String>) {
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     let name_lc = name.to_ascii_lowercase();
+    let goal_id = if name.is_empty() {
+        super::wp_goal_identity(goal).unwrap_or_default()
+    } else {
+        name
+    };
 
     // RTE class (obligation automatically inserted by WP; the name contains
     // feature keywords)
@@ -52,6 +60,9 @@ pub fn classify_wp_goal(goal: &serde_json::Value) -> (String, Option<String>) {
         || name_lc.contains("initialization")
         || name_lc.contains("dangling")
         || name_lc.contains("pointer_validity")
+        || name_lc.starts_with("assertion 'rte,pointer_value'")
+        || name_lc == "rte,pointer_value"
+        || pointer_value_goal_id(goal_id)
     {
         return ("rte_pointer".into(), None);
     }
@@ -74,6 +85,23 @@ pub fn classify_wp_goal(goal: &serde_json::Value) -> (String, Option<String>) {
     ("spec".into(), None)
 }
 
+/// WP's generated pointer guard ID, including renumbered and split goals.
+fn pointer_value_goal_id(id: &str) -> bool {
+    if !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+        return false;
+    }
+    let Some((_, suffix)) = id.rsplit_once("_assert_rte_pointer_value") else {
+        return false;
+    };
+    suffix.is_empty()
+        || suffix.strip_prefix('_').is_some_and(|suffix| {
+            suffix.split('_').all(|part| {
+                let digits = part.strip_prefix("part").unwrap_or(part);
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+}
+
 /// Which failure this is, and what to write about it.
 ///
 /// Ordered, and the order is the finding: a timeout is read before anything
@@ -89,29 +117,21 @@ fn classify_failure_reason(
     from_cache: bool,
     push_evidence: &mut impl FnMut(&str, serde_json::Value),
 ) -> (&'static str, &'static str, &'static str) {
-    // A terminates goal that timed out, and only that: it is the measured shape
-    // of a missing measure. A FAILED or setup-shaped one is a backend or
-    // configuration fault like any other goal's and falls through to those
-    // branches, which send the caller to self_check rather than to a variant.
-    let terminates_timed_out = goal_kind == "terminates"
+    // Arsenic reports both unproved bubble-sort termination goals as
+    // TIMEOUT. Selenium can report one as UNKNOWN. Both need termination
+    // advice; FAILED or setup errors still reach the backend diagnosis.
+    let termination_open = goal_kind == "terminates"
         && (crate::mcp::status::status_is_timeout(normalized_status)
-            || crate::mcp::status::status_is_timeout(raw_status));
-    let classification = if terminates_timed_out {
-        // Ahead of the timeout branch, because that is how these arrive.
-        // Measured on Frama-C 33: a loop with no variant and a recursion with
-        // no decreases both leave their terminates goal as Timeout, and no
-        // budget closes it, since the fact the prover would need was never
-        // written. The default "terminates \true" is proved as if written.
+            || crate::mcp::status::status_is_timeout(raw_status)
+            || raw_status.eq_ignore_ascii_case("unknown"));
+    let classification = if termination_open {
         push_evidence("goal_kind", json!(goal_kind));
         (
             "termination_unproved",
             "high",
-            "This is the function's terminates obligation, which Frama-C 33 generates for the \
-             default \"terminates \\true\" as if it were written, and a longer timeout will not \
-             close it. One of three things is missing: a loop variant on a loop in the body, a \
-             decreases clause on a recursive function (WP warns \"Missing decreases clause\"), \
-             or a terminates clause on a callee that may not return. Add the measure, or state \
-             the condition under which the function terminates as its own terminates clause.",
+            "This is the function's termination obligation. Inspect the sequent for a missing \
+             loop variant, a decreases clause on recursion, or a callee termination condition. \
+             Supply the needed measure or state the inputs under which the function terminates.",
         )
     } else if crate::mcp::status::status_is_timeout(normalized_status)
         || crate::mcp::status::status_is_timeout(raw_status)
@@ -141,7 +161,7 @@ fn classify_failure_reason(
                 // goal name.
                 "Set retry_unproved to tell a slow goal from an unprovable one: it re-runs at double the budget and reports which flip. If none flip, more time is not the fix. This one is a runtime-error check, so read the goal's own predicate rather than its name: the name's trailing number counts siblings from one statement and names none of them, while the predicate says which access is open. context {want: [\"rte_obligations\"]} adds the drafted requires, which no goal carries, and is the fallback when this goal carries no predicate either."
             } else {
-                "Set retry_unproved to tell a slow goal from an unprovable one: it re-runs at double the budget and reports which flip. If none flip, more time is not the fix -- read the VC and supply the missing fact."
+                "Set retry_unproved to tell a slow goal from an unprovable one: it re-runs at double the budget and reports which flip. If none flip, more time is not the fix -- read the VC; a fact it seems to lack is a hypothesis to test, not a diagnosis from the timeout."
             },
         )
     } else if text.contains("prover")
@@ -333,7 +353,7 @@ fn classify_failure_reason(
         (
             "prover_unknown",
             "low",
-            "Inspect the VC details before changing annotations.",
+            "Unknown is not a timeout and not a solver failure: no prover decided this goal. Read the sequent; a fact it lacks is a hypothesis to test, not a diagnosis from the status.",
         )
     };
 
@@ -1200,7 +1220,7 @@ pub fn goal_scope_key(goal: &serde_json::Value) -> &str {
 /// how "is a marker an owner" came to be answered differently at each.
 pub fn goal_owner_name(goal: &serde_json::Value) -> Option<&str> {
     let owner = goal_scope_key(goal);
-    (!owner.is_empty() && !owner.starts_with('#')).then_some(owner)
+    (!owner.is_empty() && !bare_marker(owner).starts_with('#')).then_some(owner)
 }
 
 /// Whether WP replayed this goal's verdict from its cache instead of proving
@@ -2083,12 +2103,31 @@ pub fn wp_memory_model_hypotheses_in_text(text: &str) -> Vec<serde_json::Value> 
     })])
 }
 
+/// Call-site property prefixes from the names WP assigned to its own
+/// generated behaviors. A user behavior can occupy the default name, in
+/// which case WP prints a different name, such as wp_typed_nocast_0.
+pub(crate) fn memory_model_call_properties(text: &str) -> HashMap<String, String> {
+    hypothesis_blocks(text, MEMORY_MODEL_HYPOTHESIS_MARKER)
+        .into_iter()
+        .filter_map(|(function, block)| {
+            let (_, after) = block.split_once("behavior ")?;
+            let (behavior, _) = after.split_once(':')?;
+            let behavior = behavior.trim();
+            if behavior.is_empty() || !behavior.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return None;
+            }
+            Some((format!("{function}_{behavior}_requires"), function))
+        })
+        .collect()
+}
+
+const MEMORY_MODEL_HYPOTHESIS_MARKER: &str = "Memory model hypotheses for function";
+
 fn collect_memory_model_hypotheses(messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
     // The fixed prefix WP prints before the function name. Unlike the abort
     // wording, this is not a label drawn from a table of goal kinds: it is
     // emitted once per function, and the function's own name follows it in
     // quotes, so the match identifies a function rather than a class of goals.
-    const MARKER: &str = "Memory model hypotheses for function";
 
     let mut found: Vec<serde_json::Value> = Vec::new();
     let mut unparsed = 0usize;
@@ -2108,7 +2147,7 @@ fn collect_memory_model_hypotheses(messages: &[serde_json::Value]) -> Vec<serde_
             .unwrap_or_default();
         let by_category =
             message.get("category").and_then(|value| value.as_str()) == Some("hypothesis");
-        let blocks = hypothesis_blocks(text, MARKER);
+        let blocks = hypothesis_blocks(text, MEMORY_MODEL_HYPOTHESIS_MARKER);
         if !by_category && blocks.is_empty() {
             continue;
         }

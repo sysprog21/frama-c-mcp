@@ -222,6 +222,58 @@ A fact about a returned pointer belongs in the callee's `ensures`, where the
 ghost index still exists. A caller holding only the pointer cannot reconstruct
 its offset (acsl-skills `acsl-spec/references/patterns.md`).
 
+## Parsers over untrusted input
+
+Code that consumes a length-prefixed buffer fails in the same few places, and a
+spec that only rules out runtime errors lets the parser parse wrongly.
+[skills/frama-c-proofreader/examples/parser](../skills/frama-c-proofreader/examples/parser/README.md)
+is a small original parser (a length byte, then that many payload bytes) that
+puts each shape below in one file. The shapes are adapted from acsl-skills
+`acsl-spec/references/parsers.md` and `loops.md`.
+
+- **A cursor contract with both bounds of `eaten`.** The element parser ensures
+  `\result == 0 ==> 2 <= *eaten <= len`. The upper bound makes the caller's
+  `remain -= eaten` free of unsigned wraparound, and the lower bound is what
+  makes `loop variant remain` decrease. Dropping either shows up in the caller,
+  as an overflow goal or a variant goal, and looks like the caller's bug.
+- **Success is forced, not only safety.** An element parser whose `ensures` are
+  all implications from `\result == 0` is satisfied by `return -1;`. State when
+  it must succeed (`1 <= buf[0] <= len - 1` gives `\result == 0`), tie the
+  payload to the input (`*plen == buf[0]`), and give each failure its own
+  clause (empty, zero length, truncation).
+- **A guarded unsigned subtraction.** `len - 1 < l` is written only after
+  `len == 0` has returned, so it cannot wrap. With the emptiness test removed
+  the read `buf[0]` and the `progress` and `empty` clauses no longer close
+  (the README's third mutant).
+- **A nullable pointer that is tested.** `buf == \null || \valid_read(...)`
+  promises callers that NULL is accepted, so every body that uses `buf` tests it
+  first and the contract says what happens (`ensures empty:`). A body that uses
+  the pointer unconditionally gets `requires \valid_read(...)`, and a nullable
+  clause on it holds only while every caller happens to pass a valid pointer.
+- **Rebase only after the input is validated.** For `(base, off, len)`, return
+  on `base == NULL` and on `len == 0` before forming `buf = base + off`, then
+  restate the window over `buf` with an `assert`. Forming `base + off` on a
+  NULL base is undefined, and acsl-skills reports it as a goal under
+  `-warn-invalid-pointer`; this page did not measure that flag. Empty and NULL
+  are different answers: here an empty window is zero records and NULL is an error,
+  and the contract states both.
+- **A functional postcondition for the consumer.** `*count + *payload == len`
+  says every byte was accounted for exactly once, and it rests on the loop
+  invariant `n + p + remain == len`. It notices a body that adds the wrong
+  increment to the payload total. It does not say that valid input succeeds or
+  that a zero or truncated record fails; `lv_scan` states only the one-record
+  case, and the README lists the rest as exercised by the harness alone.
+- **Initialise the locals a call fills.** Eva reports `\initialized(&eaten)`
+  at the loop when `plen` and `eaten` start undefined.
+
+Counts, the mutant table, what is proved versus only run by the harness, and
+the Eva alarm that keeps `check` at `incomplete` are in the example's README;
+they are not repeated here. In short: the first one-line mutant loses a goal
+while every RTE goal stays valid, so a spec of only runtime-error guards would
+pass it (the others also lose contract goals, and one an RTE goal), and the
+example's `main` has no `ensures`, so no WP result says anything
+about it.
+
 ## Frame conditions
 
 Categories `bad_assigns` and `weak_loop_assigns`, code `UNCONSTRAINED_ASSIGNS`.
