@@ -2350,6 +2350,13 @@ fn deviations_replace_whole_options_exactly_once() {
     refuses(&[dev(&["-wp-timeout", "5"], &["-wp-timeout", "9"], "  ")], "blank reason");
     refuses(&[dev(&["5"], &["9"], "operand only")], "splits an option");
     refuses(&[dev(&["-wp-timeout"], &["-wp-steps"], "name only")], "splits an option");
+
+    // An operand that ends in .c is still an operand, and a source file is not.
+    let with_fct: Vec<String> = ["-wp", "-wp-fct", "x.c", "a.c"].map(String::from).to_vec();
+    let operand_only = deviated_argv(&with_fct, &[dev(&["x.c"], &["y.c"], "operand")]);
+    assert!(operand_only.unwrap_err().contains("splits an option"));
+    let source = deviated_argv(&with_fct, &[dev(&["a.c"], &["b.c"], "other source")]).unwrap();
+    assert_eq!(source, ["-wp", "-wp-fct", "x.c", "b.c"]);
     refuses(&[dev(&[], &["-wp"], "empty")], "is empty");
 
     // A later deviation cannot rewrite what an earlier one wrote.

@@ -80,6 +80,45 @@ fn a_prover_removal_without_a_prior_addition_is_not_applied() {
     assert_eq!(out.unreproduced().len(), 1);
 }
 
+// The deviation matcher counts an option's operands with operand_count while
+// the interpreter reads them with its own match, so the two are tied here: for
+// every known option the first span the interpreter returns is the option and
+// exactly the operands operand_count names.
+#[test]
+fn operand_count_agrees_with_the_spans_the_interpreter_reads() {
+    use frama_c_mcp::mcp::server::recipe::operand_count;
+    let options: [(&str, Option<&str>); 17] = [
+        ("-wp", None),
+        ("-no-wp", None),
+        ("-wp-rte", None),
+        ("-wp-smoke-tests", None),
+        ("-wp-no-smoke-dead-call", None),
+        ("-warn-unsigned-overflow", None),
+        ("-warn-unsigned-downcast", None),
+        ("-warn-invalid-pointer", None),
+        ("-no-warn-unaligned-pointer", None),
+        ("-wp-timeout", Some("5")),
+        ("-wp-prover", Some("z3")),
+        ("-wp-model", Some("Typed")),
+        ("-machdep", Some("gcc_x86_32")),
+        ("-wp-prop", Some("a")),
+        ("-wp-fct", Some("f")),
+        ("-inline-calls", Some("f")),
+        ("-wp-warn-key", Some("k=v")),
+    ];
+    for (option, operand) in options {
+        let mut vector = vec!["-wp", option];
+        vector.extend(operand);
+        vector.push("a.c");
+        let out = interpret(&argv(&vector), "r", &[]).unwrap();
+        let span = out.spans.iter().find(|s| s.tokens[0] == option).expect(option);
+        assert_eq!(span.tokens.len(), 1 + operand_count(option), "{option}");
+        assert_eq!(operand_count(option), usize::from(operand.is_some()), "{option}");
+    }
+    assert_eq!(operand_count("-wp-timeout=5"), 0, "an attached value is in its own token");
+    assert_eq!(operand_count("-unknown-option"), 0);
+}
+
 // Frama-C reads an empty entry as something: no prover, no goal, or an abort.
 // Dropping it would run a different command and still call it applied.
 #[test]

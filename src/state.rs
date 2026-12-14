@@ -751,13 +751,26 @@ fn validate_recipe_run(at: &str, root: &str, run: &RecipeRun) -> Result<(), Stri
     Ok(())
 }
 
-/// Whether tokens[start..end] is made of whole options, judged without an
-/// option table: it opens on an option or a source file and the next token
-/// opens another option or is a source file. A sequence that splits an option
-/// from its operand fails the second half.
+/// Whether tokens[start..end] is made of whole options: it opens on an option
+/// or a source file and the next token does too. A token a known option takes
+/// as its operand never opens anything, even when it ends in .c, so a sequence
+/// that splits an option from its operand fails. An option the interpreter does
+/// not know is taken to have no operand, and the token after it counts as a
+/// source file only when it ends in .c.
 fn on_option_boundaries(tokens: &[String], start: usize, end: usize) -> bool {
-    let opens = |t: &String| t.starts_with('-') || t.ends_with(".c");
-    opens(&tokens[start]) && tokens.get(end).is_none_or(opens)
+    let mut opens = vec![false; tokens.len()];
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token.starts_with('-') {
+            opens[i] = true;
+            i += 1 + crate::mcp::server::recipe::operand_count(token);
+        } else {
+            opens[i] = token.ends_with(".c");
+            i += 1;
+        }
+    }
+    opens[start] && opens.get(end).copied().unwrap_or(true)
 }
 
 /// Where a contiguous token sequence occurs exactly once, or why not.

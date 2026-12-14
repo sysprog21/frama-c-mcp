@@ -157,6 +157,18 @@ fn arity(option: &str) -> Option<usize> {
     }
 }
 
+/// How many separate tokens after this option token are its operands, for the
+/// options this interpreter knows. An attached form carries its value in the
+/// same token, and an option it does not know is taken to have none, so the
+/// caller must not read a following token as certainly an option or a file.
+pub fn operand_count(token: &str) -> usize {
+    if token == CPP_OPTION {
+        1
+    } else {
+        arity(token).unwrap_or(0)
+    }
+}
+
 /// A path as the vector means it: absolute stays, relative is read against the
 /// recipe's root. Not normalized, so ".." survives into the spelling the load,
 /// the profile comparison and the receipt all share.
