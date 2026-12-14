@@ -276,7 +276,7 @@ impl FramaCMcpServer {
                 // Persisted conclusions can outlive the session profile
                 // registry.
                 None if requested_profile.is_none() => None,
-                None => return Err(unknown_verify_profile(name, &state.verification_profiles)),
+                None => return Err(unknown_verify_profile(name, &state)),
                 Some(profile) => {
                     if profile.model.is_none()
                         || profile.provers.is_empty()

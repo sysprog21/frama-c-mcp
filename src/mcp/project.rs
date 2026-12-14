@@ -389,13 +389,16 @@ impl FramaCMcpServer {
         let registering = params
             .verify_profiles
             .as_ref()
-            .map(crate::state::parse_verification_profiles)
+            .map(crate::state::parse_profile_registry)
             .transpose()
             .map_err(|e| McpError::invalid_params(e, None))?;
         let profile = {
             let mut state = self.state.write().await;
             if let Some(parsed) = registering {
-                state.verification_profiles = parsed;
+                // Both maps replaced together: a registry is one document, so
+                // a name dropped from it must not survive in the other map.
+                state.verification_profiles = parsed.legacy;
+                state.recipe_profiles = parsed.recipe;
                 state.verification_profiles_source = params.verify_profiles_source.clone();
             }
             match &params.verify_profile {
@@ -404,7 +407,7 @@ impl FramaCMcpServer {
                         .verification_profiles
                         .get(name)
                         .cloned()
-                        .ok_or_else(|| unknown_verify_profile(name, &state.verification_profiles))?,
+                        .ok_or_else(|| unknown_verify_profile(name, &state))?,
                 ),
                 None => None,
             }
@@ -842,11 +845,18 @@ impl FramaCMcpServer {
         }
         {
             let state = self.state.read().await;
-            if !state.verification_profiles.is_empty() {
+            if !state.verification_profiles.is_empty() || !state.recipe_profiles.is_empty() {
                 result["verify_profiles_registered"] = json!({
                     "names": state.verification_profiles.keys().collect::<Vec<_>>(),
                     "source": state.verification_profiles_source,
                 });
+
+                // Only when there are some, so a registry without recipes
+                // reports exactly what it did.
+                if !state.recipe_profiles.is_empty() {
+                    result["verify_profiles_registered"]["recipe_names"] =
+                        json!(state.recipe_profiles.keys().collect::<Vec<_>>());
+                }
             }
         }
         Ok(json_result(result))

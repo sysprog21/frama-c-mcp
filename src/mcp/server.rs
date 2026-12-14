@@ -1777,11 +1777,19 @@ pub fn cpp_extra_args(options: &ProjectLoadOptions) -> Option<String> {
 /// Taken out of the lookup so a caller already holding the state guard can
 /// build the same message without dropping it, which is what the registration
 /// path has to do to stay atomic.
-pub fn unknown_verify_profile(
-    name: &str,
-    registered: &std::collections::BTreeMap<String, crate::state::VerificationProfile>,
-) -> McpError {
-    let known: Vec<&str> = registered.keys().map(String::as_str).collect();
+pub fn unknown_verify_profile(name: &str, state: &crate::state::SessionState) -> McpError {
+    // A recipe name is registered, just not usable here: answering "no profile
+    // named" would send the caller to re-register something that exists.
+    if state.recipe_profiles.contains_key(name) {
+        return McpError::invalid_params(
+            format!(
+                "\"{name}\" is a recipe profile, which run_wp runs by name with run; \
+                 verify_profile takes only settings profiles"
+            ),
+            None,
+        );
+    }
+    let known: Vec<&str> = state.verification_profiles.keys().map(String::as_str).collect();
     McpError::invalid_params(
         format!(
             "no verify_profile named \"{name}\". Registered: {}. Register them through \
@@ -1811,7 +1819,7 @@ impl FramaCMcpServer {
         if let Some(profile) = state.verification_profiles.get(name) {
             return Ok(profile.clone());
         }
-        Err(unknown_verify_profile(name, &state.verification_profiles))
+        Err(unknown_verify_profile(name, &state))
     }
 }
 

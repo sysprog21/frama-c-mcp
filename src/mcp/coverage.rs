@@ -696,7 +696,7 @@ impl FramaCMcpServer {
                 let profile = state
                     .verification_profiles
                     .get(name)
-                    .ok_or_else(|| unknown_verify_profile(name, &state.verification_profiles))?;
+                    .ok_or_else(|| unknown_verify_profile(name, &state))?;
                 if profile.functions.is_empty() {
                     return Err(McpError::invalid_params(
                         format!("verify_profile {name:?} declares no functions to measure"),
