@@ -5362,6 +5362,8 @@ pub fn frama_c_version_limitations(frama_c: &serde_json::Value) -> Vec<String> {
     lines
 }
 
+#[path = "recipe.rs"]
+pub mod recipe;
 #[path = "contracts.rs"]
 pub mod contracts;
 use contracts::{result_unconstrained_findings, unconstrained_assigns_findings};

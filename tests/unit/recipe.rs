@@ -1,0 +1,173 @@
+use frama_c_mcp::mcp::server::recipe::{interpret, normalize_argv, resolve_path, SpanKind};
+use frama_c_mcp::state::InertOmission;
+
+fn argv(tokens: &[&str]) -> Vec<String> {
+    tokens.iter().map(|t| t.to_string()).collect()
+}
+
+fn omit(tokens: &[&str], measured: &str) -> InertOmission {
+    InertOmission { tokens: argv(tokens), measured: measured.to_string() }
+}
+
+// The sched-smoke command exactly as its gate spells it, which repeats the
+// prover option and carries both options the socket route cannot apply.
+fn sched_smoke() -> Vec<String> {
+    argv(&[
+        "-machdep", "gcc_x86_32", "-no-warn-unaligned-pointer", "-wp", "-wp-rte",
+        "-wp-prover", "alt-ergo,z3", "-wp-timeout", "5",
+        "-wp-warn-key", "pedantic-assigns=inactive",
+        "-cpp-extra-args=-I ../../include -I /abs/arch -DAC_CONFIG_WAITQ=1 -DCONFIG_EVENT_LOG=0",
+        "-wp-prover", "z3", "-wp-model", "Typed+cast", "-wp-smoke-tests",
+        "-wp-prop=-@terminates", "-wp-fct", "_ac_sched_pop_prio_unlocked,ac_event_log",
+        "sched-driver.c",
+    ])
+}
+
+#[test]
+fn a_native_vector_becomes_settings_and_names_what_it_could_not_apply() {
+    let out = interpret(&sched_smoke(), "tools/frama-c", &[]).unwrap();
+    let s = &out.settings;
+    assert_eq!(s.machdep.as_deref(), Some("gcc_x86_32"));
+    assert!(s.rte && s.smoke && s.smoke_dead_call);
+    assert_eq!(s.provers, ["z3"], "the last -wp-prover wins");
+    assert_eq!(s.timeout, Some(5));
+    assert_eq!(s.model.as_deref(), Some("Typed+cast"));
+    assert_eq!(s.prop.as_deref(), Some("-@terminates"));
+    assert_eq!(s.functions, ["_ac_sched_pop_prio_unlocked", "ac_event_log"]);
+    assert_eq!(s.files, ["tools/frama-c/sched-driver.c"]);
+    assert_eq!(s.include_paths, ["tools/frama-c/../../include", "/abs/arch"]);
+    assert_eq!(s.defines, ["AC_CONFIG_WAITQ=1", "CONFIG_EVENT_LOG=0"]);
+
+    let prover_kinds: Vec<&SpanKind> = out
+        .spans
+        .iter()
+        .filter(|sp| sp.tokens.first().is_some_and(|t| t == "-wp-prover"))
+        .map(|sp| &sp.kind)
+        .collect();
+    assert_eq!(prover_kinds, [&SpanKind::Superseded, &SpanKind::Applied]);
+
+    let unreproduced: Vec<Vec<String>> = out.unreproduced().iter().map(|sp| sp.tokens.clone()).collect();
+    assert_eq!(
+        unreproduced,
+        [argv(&["-no-warn-unaligned-pointer"]), argv(&["-wp-warn-key", "pedantic-assigns=inactive"])]
+    );
+}
+
+// Naming an unapplied option with its measurement is what keeps a run's
+// evidence true, so the span carries the text and stops counting.
+#[test]
+fn a_measured_omission_is_inert_and_no_longer_unreproduced() {
+    let inert = [
+        omit(&["-no-warn-unaligned-pointer"], "sched-pop 80/80 with and without it"),
+        omit(&["-wp-warn-key", "pedantic-assigns=inactive"], "80/80 either way"),
+    ];
+    let out = interpret(&sched_smoke(), "r", &inert).unwrap();
+    assert!(out.unreproduced().is_empty());
+    let inerts: Vec<&SpanKind> = out.spans.iter().map(|s| &s.kind).filter(|k| matches!(k, SpanKind::Inert(_))).collect();
+    assert_eq!(inerts.len(), 2);
+    assert_eq!(inerts[0], &SpanKind::Inert("sched-pop 80/80 with and without it".to_string()));
+}
+
+// No token dropped, reordered or duplicated, including inside the cpp value.
+#[test]
+fn the_spans_conserve_the_normalized_vector() {
+    for vector in [
+        sched_smoke(),
+        argv(&["-cpp-extra-args", "-I a -DX=1 -include h.h", "-wp", "-bogus", "stray", "x.c"]),
+        argv(&["-wp-timeout=7", "-wp-prop", "p", "x.c"]),
+    ] {
+        let out = interpret(&vector, "r", &[]).unwrap();
+        let flat: Vec<String> = out.spans.iter().flat_map(|s| s.tokens.clone()).collect();
+        assert_eq!(flat, normalize_argv(&vector), "{vector:?}");
+    }
+}
+
+#[test]
+fn an_absent_flag_is_a_setting_not_an_omission() {
+    let out = interpret(&argv(&["-wp", "x.c"]), "r", &[]).unwrap();
+    let s = &out.settings;
+    assert!(!s.rte && !s.smoke && !s.warn_invalid_pointer);
+    assert!(!s.warn_unsigned_overflow && !s.warn_unsigned_downcast);
+    assert!(s.smoke_dead_call, "WP's default is dead-call goals on");
+    assert_eq!(s.timeout, None);
+    assert!(out.unreproduced().is_empty());
+}
+
+#[test]
+fn inlining_and_the_dead_call_flag_are_settings() {
+    let out = interpret(
+        &argv(&["-inline-calls", "_ac_channel_unbind_message", "-wp-smoke-tests", "-wp-no-smoke-dead-call", "c.c"]),
+        "r",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(out.settings.inline_calls, ["_ac_channel_unbind_message"]);
+    assert!(out.settings.smoke && !out.settings.smoke_dead_call);
+    assert!(out.unreproduced().is_empty());
+}
+
+// An operand is read by the option that owns it: a file-looking operand is not
+// a source, and an unknown option cannot swallow the next token silently.
+#[test]
+fn an_operand_is_never_read_as_a_source_file() {
+    let out = interpret(&argv(&["-wp-model", "m.c", "real.c"]), "r", &[]).unwrap();
+    assert_eq!(out.settings.files, ["r/real.c"]);
+    assert_eq!(out.settings.model.as_deref(), Some("m.c"));
+
+    let out = interpret(&argv(&["-mystery", "operand", "real.c"]), "r", &[]).unwrap();
+    assert_eq!(out.unreproduced().len(), 2, "the option and its operand are both flagged");
+    assert_eq!(out.settings.files, ["r/real.c"]);
+}
+
+#[test]
+fn only_the_two_cpp_forms_are_carried() {
+    let out = interpret(&argv(&["-cpp-extra-args=-Iinc -D X=2 -include h.h -std=c99 \"-DQ=1\"", "a.c"]), "r", &[]).unwrap();
+    assert_eq!(out.settings.include_paths, ["r/inc"]);
+    assert_eq!(out.settings.defines, ["X=2"]);
+    let unsupported: Vec<String> = out
+        .spans
+        .iter()
+        .filter(|s| matches!(s.kind, SpanKind::Unsupported(_)))
+        .flat_map(|s| s.tokens.clone())
+        .collect();
+    assert_eq!(unsupported, ["-include", "h.h", "-std=c99", "\"-DQ=1\""]);
+}
+
+#[test]
+fn the_unsigned_checks_travel_as_a_pair() {
+    let both = interpret(&argv(&["-warn-unsigned-overflow", "-warn-unsigned-downcast", "a.c"]), "r", &[]).unwrap();
+    assert!(both.unreproduced().is_empty());
+    assert!(both.settings.warn_unsigned_overflow && both.settings.warn_unsigned_downcast);
+
+    let lone = interpret(&argv(&["-warn-unsigned-overflow", "a.c"]), "r", &[]).unwrap();
+    let flagged: Vec<Vec<String>> = lone.unreproduced().iter().map(|s| s.tokens.clone()).collect();
+    assert_eq!(flagged, [argv(&["-warn-unsigned-overflow"])]);
+}
+
+#[test]
+fn an_unreadable_vector_is_an_error_naming_the_token() {
+    let err = |tokens: &[&str], inert: &[InertOmission]| interpret(&argv(tokens), "r", inert).unwrap_err().to_string();
+    assert!(err(&["-wp-timeout"], &[]).contains("no operand"));
+    assert!(err(&["-wp-timeout", "-wp"], &[]).contains("is an option, not its operand"));
+    assert!(err(&["-wp-timeout", "soon", "a.c"], &[]).contains("whole number"));
+    assert!(err(&["-wp-timeout", "5", "-wp-timeout", "6", "a.c"], &[]).contains("twice"));
+    assert!(err(&["-wp-model", "A", "-wp-model", "B", "a.c"], &[]).contains("twice"));
+    assert!(err(&["-cpp-extra-args"], &[]).contains("no operand"));
+
+    // The same value twice is harmless.
+    assert!(interpret(&argv(&["-wp-timeout", "5", "-wp-timeout", "5", "a.c"]), "r", &[]).is_ok());
+
+    // A measurement cannot excuse an option the server applies, and cannot
+    // reach inside a preprocessor argument.
+    assert!(err(&["-wp-rte", "a.c"], &[omit(&["-wp-rte"], "m")]).contains("which this server applies"));
+    assert!(err(&["-cpp-extra-args=-DX", "a.c"], &[omit(&["-cpp-extra-args=-DX"], "m")]).contains("preprocessor"));
+    assert!(err(&["-wp", "a.c"], &[omit(&["-nope"], "m")]).contains("does not occur"));
+}
+
+#[test]
+fn paths_resolve_against_the_root_without_normalizing() {
+    assert_eq!(resolve_path("tools/frama-c", "../x.h"), "tools/frama-c/../x.h");
+    assert_eq!(resolve_path("tools/frama-c/", "x.c"), "tools/frama-c/x.c");
+    assert_eq!(resolve_path("tools", "/abs/x.c"), "/abs/x.c");
+    assert_eq!(resolve_path("", "x.c"), "x.c");
+}

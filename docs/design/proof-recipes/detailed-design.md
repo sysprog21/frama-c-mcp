@@ -90,7 +90,7 @@ Error handling: every refusal is `invalid_params` naming
 
 ```
 pub struct Span { pub tokens: Vec<String>, pub kind: SpanKind }  // ordered
-pub enum SpanKind { Applied, Unreproduced(String), Inert(String), Unsupported(String) }
+pub enum SpanKind { Applied, Superseded, Unreproduced(String), Inert(String), Unsupported(String) }
 pub struct Interpreted { pub settings: RunSettings, pub spans: Vec<Span> }
 pub struct RunSettings {
     pub files: Vec<String>, pub include_paths: Vec<String>,
@@ -136,16 +136,25 @@ consumes exactly its arity, so an operand is never read as a source file.
 
 Defaults when absent are settings, not omissions (architecture decision 7):
 unsigned and pointer switches false, `smoke_dead_call` true, `timeout` None.
-A proof run with no `-wp-timeout` takes Frama-C's own WP default; the value is
-confirmed with `frama-c -wp-help` at step 4 and printed in the result as
-"default". A smoke run with none uses the probe's 10 seconds, also printed.
+A proof run with no `-wp-timeout` takes Frama-C's own WP default, which
+`frama-c -wp-help` on 33.0 states as 2 seconds (confirmed at step 4) and which a
+freshly spawned main instance uses; the result prints it as "default". A smoke
+run with none uses the probe's own 10 seconds, also printed, so the two
+defaults differ and the result must say which applied.
 
 A `-wp-prop` token on a smoke run is Inert only when the run lists it with its
 measurement (architecture decision 12); otherwise it is Unreproduced.
 
 Postcondition (conservation, unit property): the concatenation of all spans'
-tokens, in order, equals the normalized argv (the original with each
-`-cpp-extra-args` value split into its tokens, as recorded). No token is
+tokens, in order, equals `normalize_argv(argv)`: the original with each
+`-cpp-extra-args` value split on whitespace. The attached form becomes the
+token `-cpp-extra-args=` followed by the pieces; the separate form keeps its
+option token and is followed by the pieces. Also implemented: attached values
+for any one-operand option (`-wp-timeout=7`); a repeated single-valued option
+with a different value is an error; an inert omission naming an applied option,
+or tokens inside a preprocessor argument, is an error; the separate
+`-wp-prop X` form with an operand starting with a dash is an error (the `=`
+form carries it); `-wp-prover` spans before the last are `Superseded`. No token is
 dropped, reordered or duplicated. Pure: no I/O, no locks.
 
 Paths: relative paths resolve against `root`; absolute paths pass through
