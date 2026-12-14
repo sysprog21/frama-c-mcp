@@ -2392,3 +2392,16 @@ fn a_recipe_name_is_refused_where_a_settings_profile_is_wanted() {
     let unknown = unknown_verify_profile("other", &state).to_string();
     assert!(unknown.contains("no verify_profile named"), "{unknown}");
 }
+
+// A receipt a recipe run produced is not stored as a conclusion: there is no
+// settings profile to compare it against, so it would be filed under a target
+// it was never checked to match. Refused before the shape and hash are read.
+#[test]
+fn a_recipe_receipt_is_not_stored_as_a_conclusion() {
+    let receipt = json!({"reported": {"recipe": {"profile": "p", "run": "r"}}});
+    let error = proof_receipt_evidence_error(&receipt, 3, "f").expect("a recipe receipt is not stored");
+    assert!(error.contains("recipe run"), "{error}");
+    let plain = json!({"reported": {"failure_kind": null}});
+    let error = proof_receipt_evidence_error(&plain, 3, "f").expect("still not a valid receipt");
+    assert!(!error.contains("recipe run"), "{error}");
+}

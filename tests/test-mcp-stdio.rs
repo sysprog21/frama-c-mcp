@@ -14046,3 +14046,132 @@ async fn the_memory_model_check_is_refused_with_a_prop_filter() {
     let error = refused.expect_err("prop must be refused with the check");
     assert!(error.contains("prop"), "{error}");
 }
+
+/// A recipe profile runs a native vector by name and says whether the run is
+/// evidence for it. The assertions that matter are the ones a settings profile
+/// could not make: an option the server cannot apply makes the run exploratory
+/// unless the recipe lists it with a measurement, a floor and the implicit
+/// all-valid expectation decide the gate separately from reproduction, the
+/// recipe's identity is inside the receipt rather than beside it, and the
+/// vector's own settings reach WP rather than this server's defaults.
+#[tokio::test]
+async fn a_recipe_run_is_evidence_only_when_its_vector_was_applied_and_its_gate_held() {
+    let c_file = tutorial_c("swap-frame.c");
+    let dir = c_file.parent().unwrap().to_str().unwrap().to_string();
+    let client = spawn_mcp_client(c_file.to_str().unwrap()).await;
+
+    fn proof<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        let mut argv = vec![
+            "-wp", "-wp-model", "Typed+cast", "-wp-prover", "alt-ergo", "-wp-timeout", "10",
+            "-wp-fct", "swap",
+        ];
+        argv.extend_from_slice(extra);
+        argv.push("swap-frame.c");
+        argv
+    }
+    let measured = json!([{
+        "tokens": ["-no-warn-unaligned-pointer"],
+        "measured": "swap proves the same goals with and without it"
+    }]);
+    let reload = call_tool_json(
+        &client,
+        "reload_project",
+        json!({
+            "files": [c_file.to_str().unwrap()],
+            "verify_profiles": {
+                "demo": {"root": dir, "runs": [
+                    {"name": "proof", "argv": proof(&[]), "expect": {"min_goals": 1}},
+                    {"name": "unfaithful", "argv": proof(&["-no-warn-unaligned-pointer"])},
+                    {"name": "excused", "argv": proof(&["-no-warn-unaligned-pointer"]),
+                     "inert_omissions": measured},
+                    {"name": "floor", "argv": proof(&[]), "expect": {"min_goals": 9999}},
+                    {"name": "smoke", "argv": ["-wp", "-wp-prover", "z3", "-wp-smoke-tests",
+                                               "-wp-fct", "swap", "swap-frame.c"],
+                     "expect": {"unreachable": 0}}
+                ]},
+                "settings": {"sources": [c_file.to_str().unwrap()], "functions": ["swap"]}
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reload["verify_profiles_registered"]["names"], json!(["settings"]), "{reload:?}");
+    assert_eq!(reload["verify_profiles_registered"]["recipe_names"], json!(["demo"]), "{reload:?}");
+
+    let run = |name: &str| {
+        let client = &client;
+        let name = name.to_string();
+        async move {
+            call_tool_json(client, "run_wp", json!({"verify_profile": "demo", "run": name}))
+                .await
+                .unwrap()
+        }
+    };
+
+    let faithful = run("proof").await;
+    let recipe = &faithful["recipe"];
+    assert_eq!(recipe["evidence"], true, "{recipe:?}");
+    assert_eq!(recipe["verdict"]["reproduced"], true, "{recipe:?}");
+    assert_eq!(recipe["observed"]["goals"], recipe["observed"]["valid"], "{recipe:?}");
+    assert_eq!(faithful["effective_wp_config"]["model"], "Typed+cast", "the vector's model did not reach WP");
+    assert_eq!(
+        faithful["proof_receipt"]["reported"]["recipe"]["run"], "proof",
+        "the identity must be inside the hashed receipt: {:?}",
+        faithful["proof_receipt"]["reported"]
+    );
+    assert_eq!(
+        faithful["proof_receipt"]["reported"]["recipe"]["argv_digest"],
+        recipe["argv_digest"]
+    );
+
+    let unfaithful = run("unfaithful").await;
+    assert_eq!(unfaithful["recipe"]["verdict"]["reproduced"], false, "{unfaithful:?}");
+    assert_eq!(unfaithful["recipe"]["verdict"]["gate"], true, "the gate holds, the run is still exploratory");
+    assert_eq!(unfaithful["recipe"]["evidence"], false);
+    assert_eq!(unfaithful["recipe"]["unreproduced_options"], json!([["-no-warn-unaligned-pointer"]]));
+
+    let excused = run("excused").await;
+    assert_eq!(excused["recipe"]["evidence"], true, "a measured omission keeps evidence: {excused:?}");
+    assert_eq!(excused["recipe"]["inert_omissions"][0]["measured"], "swap proves the same goals with and without it");
+
+    let floor = run("floor").await;
+    assert_eq!(floor["recipe"]["verdict"]["reproduced"], true);
+    assert_eq!(floor["recipe"]["verdict"]["failures"][0]["code"], "RECIPE_GOALS_BELOW_FLOOR", "{floor:?}");
+    assert_eq!(floor["recipe"]["evidence"], false);
+
+    let smoke = run("smoke").await;
+    assert_eq!(smoke["recipe"]["observed"]["smoke_failed"], 0, "{smoke:?}");
+    assert_eq!(smoke["recipe"]["evidence"], true, "{smoke:?}");
+    assert!(smoke.get("proof_receipt").is_none(), "a smoke run proves nothing");
+
+    // Refusals change nothing: a second statement of a setting, an unknown
+    // run, and a recipe name where a settings profile is wanted.
+    let error = call_tool_json(
+        &client,
+        "run_wp",
+        json!({"verify_profile": "demo", "run": "proof", "model": "Typed"}),
+    )
+    .await
+    .expect_err("a recipe takes its model from the vector");
+    assert!(format!("{error:?}").contains("cannot be set beside run"), "{error:?}");
+    let error = call_tool_json(&client, "run_wp", json!({"verify_profile": "demo", "run": "nope"}))
+        .await
+        .expect_err("unknown run");
+    assert!(format!("{error:?}").contains("has no run"), "{error:?}");
+    let error = call_tool_json(&client, "run_wp", json!({"verify_profile": "demo", "functions": ["swap"]}))
+        .await
+        .expect_err("a recipe name without run");
+    assert!(format!("{error:?}").contains("recipe profile"), "{error:?}");
+
+    // check reports a refused reload inside its answer instead of failing the
+    // call, so the refusal is read off the payload: incomplete, with the reason.
+    let checked = call_tool_json(&client, "check", json!({"function": "swap", "verify_profile": "demo"}))
+        .await
+        .unwrap();
+    assert_eq!(checked["verdict"], "incomplete", "check does not run recipes");
+    assert!(
+        checked["reload"]["error"].as_str().is_some_and(|e| e.contains("recipe profile")),
+        "{:?}",
+        checked["reload"]
+    );
+}

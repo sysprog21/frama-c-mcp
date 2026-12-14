@@ -1071,7 +1071,7 @@ struct WpRunSubject {
 ///
 /// The guard goes back to the caller. Dropping it removes the directory, so a
 /// caller that needs the file to outlive one statement has to hold it.
-fn write_ast_source_file(
+pub(crate) fn write_ast_source_file(
     source: &str,
     prefix: &str,
 ) -> Result<(String, tempfile::TempDir), McpError> {
@@ -2855,7 +2855,7 @@ impl FramaCMcpServer {
     /// another, so the first answer is stale by the time the lock is held. The
     /// message is long enough that stating it twice made the second check read
     /// as a different rule.
-    async fn refuse_run_wp_while_project_locked(&self) -> Result<(), McpError> {
+    pub(super) async fn refuse_run_wp_while_project_locked(&self) -> Result<(), McpError> {
         if *self.project_locked.read().await {
             return Err(project_locked_error(
                 "run_wp",
@@ -3413,6 +3413,7 @@ impl FramaCMcpServer {
                     drain_timeout_seconds: None,
                     retry_unproved: params.retry_unproved,
                     verify_profile: params.verify_profile.clone(),
+                    ..RunWpParams::default()
                 },
                 params.function.as_deref(),
                 params.detail.unwrap_or_default().is_full(),
@@ -4404,6 +4405,12 @@ impl FramaCMcpServer {
             return answer;
         }
 
+        // A recipe run owns its whole lock sequence and every setting, so it
+        // leaves before a profile is applied or a lock is taken.
+        if params.run.is_some() {
+            return self.run_recipe(params).await;
+        }
+
         // After the cancel above, for the reason stated there: resolving a
         // profile can fail on a name, and a caller getting out of a run it
         // cannot finish should not be refused over the config of a run it is
@@ -4482,6 +4489,20 @@ impl FramaCMcpServer {
         requested_provers: Option<Vec<String>>,
         profile_applied: Option<AppliedProfile>,
     ) -> Result<CallToolResult, McpError> {
+        self.run_wp_value_locked(params, requested_provers, profile_applied)
+            .await
+            .map(json_result)
+    }
+
+    /// run_wp_locked's answer before it is wrapped for the wire, for a caller
+    /// that adds to it. Wrapping first and parsing back would print the whole
+    /// WP document, read it again and print it a third time to add one key.
+    pub(super) async fn run_wp_value_locked(
+        &self,
+        params: RunWpParams,
+        requested_provers: Option<Vec<String>>,
+        profile_applied: Option<AppliedProfile>,
+    ) -> Result<serde_json::Value, McpError> {
         // Recorded, not enforced. Frama-C aborts on SOME memory model changes
         // within one process and not others: Typed+cast to Typed+nocast is
         // routine and the suite depends on it, while Bytes to Typed+cast comes
@@ -4669,6 +4690,12 @@ impl FramaCMcpServer {
         response["rte_guarded_in_place"] = json!(rte_guarded);
         response["timeout_retry"] = timeout_retry;
 
+        // Before the receipt is built, which copies it into its reported
+        // section: a recipe run's identity is part of what the hash covers.
+        if let Some(identity) = &params.recipe_identity {
+            response["recipe"] = identity.clone();
+        }
+
         // What WP assumed about the memory model, on the tool that produced the
         // proof rather than only on check. The rte value passed is wider than
         // the project's own flag on purpose: run_wp generates WP's guards in
@@ -4710,7 +4737,7 @@ impl FramaCMcpServer {
                 object.insert("verify_profile".to_string(), profile.echo);
             }
         }
-        Ok(json_result(response))
+        Ok(response)
     }
 
     /// Prove the goals that timed out a second time, at double the timeout, so

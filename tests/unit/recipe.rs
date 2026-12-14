@@ -47,9 +47,15 @@ fn a_native_vector_becomes_settings_and_names_what_it_could_not_apply() {
     assert_eq!(prover_kinds, [&SpanKind::Superseded, &SpanKind::Applied]);
 
     let unreproduced: Vec<Vec<String>> = out.unreproduced().iter().map(|sp| sp.tokens.clone()).collect();
+    // The property filter is flagged too: the vector is a smoke run, and the
+    // smoke probe runs without one (architecture decision 12).
     assert_eq!(
         unreproduced,
-        [argv(&["-no-warn-unaligned-pointer"]), argv(&["-wp-warn-key", "pedantic-assigns=inactive"])]
+        [
+            argv(&["-no-warn-unaligned-pointer"]),
+            argv(&["-wp-warn-key", "pedantic-assigns=inactive"]),
+            argv(&["-wp-prop=-@terminates"]),
+        ]
     );
 }
 
@@ -60,11 +66,12 @@ fn a_measured_omission_is_inert_and_no_longer_unreproduced() {
     let inert = [
         omit(&["-no-warn-unaligned-pointer"], "sched-pop 80/80 with and without it"),
         omit(&["-wp-warn-key", "pedantic-assigns=inactive"], "80/80 either way"),
+        omit(&["-wp-prop=-@terminates"], "16/22 with and without it, same five failed lines"),
     ];
     let out = interpret(&sched_smoke(), "r", &inert).unwrap();
     assert!(out.unreproduced().is_empty());
     let inerts: Vec<&SpanKind> = out.spans.iter().map(|s| &s.kind).filter(|k| matches!(k, SpanKind::Inert(_))).collect();
-    assert_eq!(inerts.len(), 2);
+    assert_eq!(inerts.len(), 3);
     assert_eq!(inerts[0], &SpanKind::Inert("sched-pop 80/80 with and without it".to_string()));
 }
 

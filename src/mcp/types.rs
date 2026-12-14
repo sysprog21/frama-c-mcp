@@ -410,6 +410,23 @@ pub struct RunWpParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub smoke_probe: bool,
+
+    /// Run one native command of a recipe profile, by name, under
+    /// verify_profile. The recipe's vector decides every setting, so the proof
+    /// parameters (prover, provers, timeout, par, steps, model, prop, smoke,
+    /// check_memory_model, cache, drain_timeout_seconds, retry_unproved) are
+    /// refused beside it, and functions may only repeat the vector's own
+    /// -wp-fct list. The result carries a recipe block saying which options of
+    /// the vector were applied, which were not, what was observed and whether
+    /// the run is evidence for that command.
+    pub run: Option<String>,
+
+    // Set by the recipe path, never by a caller: what names the recipe run,
+    // hashed into the receipt's reported section so a recipe run cannot be
+    // mistaken for a plain run with the same options.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub recipe_identity: Option<serde_json::Value>,
     /// WP proof cache: None, Update, Replay, Rebuild, Offline, or Cleanup.
     /// Frama-C defaults to Update, so a verdict may be replayed; each goal
     /// reports from_cache. Pass None to prove everything in this run.

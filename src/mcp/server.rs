@@ -3637,6 +3637,11 @@ impl FramaCMcpServer {
         if let Some(gap) = response.get("rte_diagnostic_gap") {
             reported["rte_diagnostic_gap"] = gap.clone();
         }
+
+        // Only a recipe run has one, so every other receipt keeps its digest.
+        if let Some(recipe) = response.get("recipe") {
+            reported["recipe"] = recipe.clone();
+        }
         response["proof_receipt"] = self
             .proof_receipt(Some(client), ProofReceiptRequest {
                 tool: "run_wp",
@@ -5364,6 +5369,8 @@ pub fn frama_c_version_limitations(frama_c: &serde_json::Value) -> Vec<String> {
 
 #[path = "recipe.rs"]
 pub mod recipe;
+#[path = "recipe_run.rs"]
+pub mod recipe_run;
 #[path = "contracts.rs"]
 pub mod contracts;
 use contracts::{result_unconstrained_findings, unconstrained_assigns_findings};

@@ -1,10 +1,9 @@
 # Proof recipes: detailed design
 
-Stage: refinement (docs/workflow.md section 2.3). Status: REVISED DRAFT after
-two independent reviews, awaiting confirmation. Implements
+Stage: refinement (docs/workflow.md section 2.3). Status: IMPLEMENTED through
+step 5, with the departures listed at the end of section 4.2. Implements
 docs/design/proof-recipes/architecture.md (as amended, decisions 9 to 12)
-without changing its modules, interfaces or core process. Nothing here is
-implemented.
+without changing its modules, interfaces or core process.
 
 ## 1. Reuse points in the existing code
 
@@ -221,6 +220,26 @@ lock, so the recipe path owns its own lock sequence.
    `run_wp_smoke_probe` with `dead_call = settings.smoke_dead_call`. No proof
    pass, no guards inherited from one.
 5. Observe, check expectations (M4), build the result (M5), release the locks.
+
+Departures from the text above, made while implementing (none changes a module
+boundary or the core process):
+
+- No `force` parameter on `load_project_locked`. The executor poisons the live
+  main process under the locks it already holds, which makes
+  `ensure_main_spawned` respawn, so the signature stays as step 0 left it.
+- `run_wp_value_locked` returns the response before it is wrapped for the
+  wire, and `run_wp_locked` wraps it, so the executor adds its block without
+  printing and re-reading the whole WP document.
+- The recipe identity reaches the receipt through an internal, skipped
+  `RunWpParams.recipe_identity`, copied into the response before the receipt is
+  built; the observed numbers and the verdict stay beside the receipt.
+- Where the vector is silent a proof run uses WP's own model, prover and
+  timeout (Typed, alt-ergo, 2 seconds), set explicitly so the run does not
+  inherit this server's defaults, and the result lists them as
+  `defaults_applied`.
+- Goals are counted over the whole receipt, not scoped by function: the run
+  starts in a fresh process, so the goal table holds this run's goals only.
+- A recipe receipt is refused by `store_function_conclusion` (section 6).
 
 ### 4.3 `inline_calls` consumers
 

@@ -37,6 +37,16 @@ pub fn proof_receipt_evidence_error(
             crate::mcp::server::receipt::RECEIPT_RECOVERY_NOTE
         ));
     }
+
+    // A recipe run has no settings profile to be compared against, so storing
+    // it would file a proof under a target it was never checked to match.
+    if receipt.pointer("/reported/recipe").is_some() {
+        return Some(
+            "proof_receipt is from a recipe run, which is not stored as a conclusion yet: a \
+             conclusion is checked against a settings profile and a recipe has none"
+                .to_string(),
+        );
+    }
     let expected_shape = crate::mcp::server::receipt::receipt_shape();
     if schema != Some(RECEIPT_SCHEMA) || shape != expected_shape {
         return Some(format!(

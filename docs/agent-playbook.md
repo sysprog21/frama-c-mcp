@@ -503,6 +503,13 @@ project, and store that receipt. The same applies to a receipt that does not
 record which functions WP ran over, or that records some other function: it is
 not evidence about the one it is filed under.
 
+When the project registers a recipe profile, run a native command of it with
+`run_wp {verify_profile, run}` and read the `recipe` block, not only the goals:
+`evidence` says whether the run counts for that command, `unreproduced_options`
+lists what this server could not apply (such a run is exploratory), and
+`verdict.failures` names a failed gate by code. A recipe run is never stored as
+a conclusion yet.
+
 `store_function_conclusion {verify_profile}` is what carries the target into
 the stored verdict, along with the `reproduce` command. Without it a conclusion
 records what was proved and not what it settles. It is refused on the same

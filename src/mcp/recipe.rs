@@ -328,6 +328,22 @@ fn unsigned_pair(settings: &RunSettings, spans: &mut [Ranged]) {
     }
 }
 
+/// The smoke probe runs without a property filter, because every filter form
+/// removes WP's synthetic smoke goals and would switch the probe off. So on a
+/// smoke run a -wp-prop is not applied, and only a recipe that lists it with a
+/// measurement keeps its evidence.
+fn smoke_ignores_prop(settings: &RunSettings, spans: &mut [Ranged]) {
+    if !settings.smoke {
+        return;
+    }
+    for (_, span) in spans.iter_mut() {
+        let is_prop = span.tokens.first().is_some_and(|t| t == "-wp-prop" || t.starts_with("-wp-prop="));
+        if is_prop {
+            span.kind = SpanKind::Unreproduced("the smoke probe runs without a property filter".to_string());
+        }
+    }
+}
+
 /// Mark the tokens each inert omission names, refusing an omission that names
 /// anything this server applies, or a token inside a preprocessor argument.
 fn mark_inert(
@@ -422,6 +438,7 @@ pub fn interpret(
     }
     supersede_provers(&mut spans);
     unsigned_pair(&settings, &mut spans);
+    smoke_ignores_prop(&settings, &mut spans);
     mark_inert(&mut spans, argv, inert)?;
     Ok(Interpreted { settings, spans: spans.into_iter().map(|(_, s)| s).collect() })
 }
