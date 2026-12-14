@@ -7,7 +7,8 @@
 //! rather than inferred from a settings object that might have dropped
 //! something quietly.
 
-use crate::state::{omission_spans, InertOmission};
+use crate::state::{omission_spans, Deviation, InertOmission, RecipeExpect};
+use serde_json::{json, Value};
 
 /// What became of one stretch of the vector.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,4 +424,172 @@ pub fn interpret(
     unsigned_pair(&settings, &mut spans);
     mark_inert(&mut spans, argv, inert)?;
     Ok(Interpreted { settings, spans: spans.into_iter().map(|(_, s)| s).collect() })
+}
+
+/// What a run was seen to do, as numbers. Built by the executor from the goals
+/// and the probe, never from the recipe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// The result line was seen, the drain finished, and nothing cancelled it.
+    pub complete: bool,
+    pub goals: usize,
+    pub valid: usize,
+
+    /// The smoke probe's failed goals, or None when it did not run, printed no
+    /// summary, or could not be read.
+    pub smoke_failed: Option<usize>,
+
+    /// The probe's classified unreachable-code count, reported beside the
+    /// compared value and not compared: it leaves out vacuous-contract
+    /// failures.
+    pub smoke_unreachable_classified: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectationFailure {
+    pub code: &'static str,
+    pub message: String,
+}
+
+pub const RECIPE_GOALS_UNPROVED: &str = "RECIPE_GOALS_UNPROVED";
+pub const RECIPE_GOALS_BELOW_FLOOR: &str = "RECIPE_GOALS_BELOW_FLOOR";
+pub const RECIPE_UNREACHABLE_MISMATCH: &str = "RECIPE_UNREACHABLE_MISMATCH";
+pub const RECIPE_UNREACHABLE_UNMEASURED: &str = "RECIPE_UNREACHABLE_UNMEASURED";
+
+/// What the native gate requires, judged against what was observed.
+///
+/// A proof run carries an implicit expectation the recipe need not state:
+/// every goal valid, because the native gate fails otherwise. An incomplete
+/// run is never a pass, whatever its counts say. A smoke run is judged on the
+/// probe's failed count only when the recipe declares one, and an expected
+/// zero needs a real observation of zero.
+pub fn check_expectations(expect: &RecipeExpect, smoke: bool, o: &Observed) -> Vec<ExpectationFailure> {
+    let mut failures = Vec::new();
+    if !smoke {
+        if !o.complete || o.valid != o.goals {
+            failures.push(ExpectationFailure {
+                code: RECIPE_GOALS_UNPROVED,
+                message: format!(
+                    "{} of {} goals valid{}",
+                    o.valid,
+                    o.goals,
+                    if o.complete { "" } else { ", and the run did not complete" }
+                ),
+            });
+        }
+        if let Some(floor) = expect.min_goals.filter(|&floor| (o.goals as u64) < u64::from(floor)) {
+            failures.push(ExpectationFailure {
+                code: RECIPE_GOALS_BELOW_FLOOR,
+                message: format!("{} goals generated, the recipe requires at least {floor}", o.goals),
+            });
+        }
+        return failures;
+    }
+    if let Some(expected) = expect.unreachable {
+        match o.smoke_failed {
+            None => failures.push(ExpectationFailure {
+                code: RECIPE_UNREACHABLE_UNMEASURED,
+                message: format!("the recipe expects {expected} unreachable statements and the probe measured none"),
+            }),
+            Some(seen) if seen as u64 != u64::from(expected) => failures.push(ExpectationFailure {
+                code: RECIPE_UNREACHABLE_MISMATCH,
+                message: format!("the probe counts {seen} failed smoke goals, the recipe expects {expected}"),
+            }),
+            Some(_) => {}
+        }
+    }
+    failures
+}
+
+/// The digest of a vector: sha256 over its JSON array, so two vectors agree
+/// exactly when every token does.
+pub fn argv_digest(argv: &[String]) -> String {
+    crate::state::sha256_hex(json!(argv).to_string().as_bytes())
+}
+
+/// What names a recipe run, known before it executes and so safe to hash into
+/// the receipt: the digests are of the vector as written and as executed.
+pub fn recipe_identity(
+    profile: &str,
+    run: &str,
+    argv: &[String],
+    executed: &[String],
+    deviations: &[Deviation],
+    inert: &[crate::state::InertOmission],
+) -> Value {
+    json!({
+        "profile": profile,
+        "run": run,
+        "argv_digest": argv_digest(argv),
+        "executed_argv_digest": argv_digest(executed),
+        "deviations": deviations,
+        "inert_omissions": inert,
+    })
+}
+
+/// Whether the vector was applied as written, excusing only what a recipe
+/// lists with a measurement: no unreproduced or unsupported span, no deviation.
+pub fn reproduced(interpreted: &Interpreted, deviations: &[Deviation]) -> bool {
+    deviations.is_empty() && interpreted.unreproduced().is_empty()
+}
+
+/// The result's recipe block: the identity, what was and was not applied, what
+/// was observed and the verdict. Evidence needs the run to have executed, the
+/// vector to be reproduced (modulo listed inert omissions) and the gate to
+/// hold. "reproduced" and "gate" are reported apart so a failing gate on a
+/// faithful run reads differently from a passing gate on an unfaithful one.
+pub fn recipe_result(
+    identity: &Value,
+    interpreted: &Interpreted,
+    deviations: &[Deviation],
+    expect: &RecipeExpect,
+    observed: Option<&Observed>,
+    failures: &[ExpectationFailure],
+    defaults_applied: Value,
+) -> Value {
+    let executed = observed.is_some();
+    let reproduced = reproduced(interpreted, deviations);
+    let gate = executed && failures.is_empty();
+    let spans: Vec<Value> = interpreted
+        .spans
+        .iter()
+        .map(|span| {
+            let (kind, note) = match &span.kind {
+                SpanKind::Applied => ("applied", None),
+                SpanKind::Superseded => ("superseded", None),
+                SpanKind::Unreproduced(why) => ("unreproduced", Some(why)),
+                SpanKind::Unsupported(why) => ("unsupported", Some(why)),
+                SpanKind::Inert(measured) => ("inert", Some(measured)),
+            };
+            json!({"tokens": span.tokens, "kind": kind, "note": note})
+        })
+        .collect();
+    let mut result = identity.clone();
+    result["spans"] = json!(spans);
+    result["unreproduced_options"] =
+        json!(interpreted.unreproduced().iter().map(|s| s.tokens.clone()).collect::<Vec<_>>());
+    result["defaults_applied"] = defaults_applied;
+    result["expected"] = json!({
+        "min_goals": expect.min_goals,
+        "unreachable": expect.unreachable,
+        "declared": expect.min_goals.is_some() || expect.unreachable.is_some(),
+    });
+    result["executed"] = json!(executed);
+    result["observed"] = match observed {
+        Some(o) => json!({
+            "complete": o.complete,
+            "goals": o.goals,
+            "valid": o.valid,
+            "smoke_failed": o.smoke_failed,
+            "smoke_unreachable_classified": o.smoke_unreachable_classified,
+        }),
+        None => Value::Null,
+    };
+    result["verdict"] = json!({
+        "reproduced": reproduced,
+        "gate": gate,
+        "failures": failures.iter().map(|f| json!({"code": f.code, "message": f.message})).collect::<Vec<_>>(),
+    });
+    result["evidence"] = json!(executed && reproduced && gate);
+    result
 }

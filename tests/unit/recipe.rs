@@ -171,3 +171,107 @@ fn paths_resolve_against_the_root_without_normalizing() {
     assert_eq!(resolve_path("tools", "/abs/x.c"), "/abs/x.c");
     assert_eq!(resolve_path("", "x.c"), "x.c");
 }
+
+use frama_c_mcp::mcp::server::recipe::{
+    argv_digest, check_expectations, recipe_identity, recipe_result, reproduced, Observed,
+    RECIPE_GOALS_BELOW_FLOOR, RECIPE_GOALS_UNPROVED, RECIPE_UNREACHABLE_MISMATCH,
+    RECIPE_UNREACHABLE_UNMEASURED,
+};
+use frama_c_mcp::state::{Deviation, RecipeExpect};
+
+fn seen(complete: bool, goals: usize, valid: usize) -> Observed {
+    Observed { complete, goals, valid, ..Default::default() }
+}
+
+fn codes(expect: &RecipeExpect, smoke: bool, o: &Observed) -> Vec<&'static str> {
+    check_expectations(expect, smoke, o).iter().map(|f| f.code).collect()
+}
+
+// Every goal valid is implicit, because the native gate fails otherwise, and an
+// unfinished run is never a pass whatever its counts say.
+#[test]
+fn a_proof_run_must_be_complete_valid_and_above_its_floor() {
+    let floor = RecipeExpect { min_goals: Some(80), unreachable: None };
+    assert!(codes(&floor, false, &seen(true, 80, 80)).is_empty());
+    assert_eq!(codes(&floor, false, &seen(true, 80, 79)), [RECIPE_GOALS_UNPROVED]);
+    assert_eq!(codes(&floor, false, &seen(false, 80, 80)), [RECIPE_GOALS_UNPROVED]);
+    assert_eq!(codes(&floor, false, &seen(true, 79, 79)), [RECIPE_GOALS_BELOW_FLOOR]);
+    assert_eq!(
+        codes(&floor, false, &seen(true, 10, 9)),
+        [RECIPE_GOALS_UNPROVED, RECIPE_GOALS_BELOW_FLOOR]
+    );
+
+    // No floor declared: still all valid, and 0 of 0 is not refused by itself.
+    let none = RecipeExpect::default();
+    assert_eq!(codes(&none, false, &seen(true, 5, 4)), [RECIPE_GOALS_UNPROVED]);
+    assert!(codes(&none, false, &seen(true, 0, 0)).is_empty());
+}
+
+#[test]
+fn a_smoke_run_compares_the_probe_count_and_needs_a_real_zero() {
+    let five = RecipeExpect { min_goals: None, unreachable: Some(5) };
+    let probe = |failed: Option<usize>| Observed { complete: true, smoke_failed: failed, ..Default::default() };
+    assert!(codes(&five, true, &probe(Some(5))).is_empty());
+    assert_eq!(codes(&five, true, &probe(Some(6))), [RECIPE_UNREACHABLE_MISMATCH]);
+    assert_eq!(codes(&five, true, &probe(None)), [RECIPE_UNREACHABLE_UNMEASURED]);
+
+    let zero = RecipeExpect { min_goals: None, unreachable: Some(0) };
+    assert!(codes(&zero, true, &probe(Some(0))).is_empty());
+    assert_eq!(codes(&zero, true, &probe(None)), [RECIPE_UNREACHABLE_UNMEASURED], "no observation is not zero");
+
+    // Nothing declared: nothing to fail, and the result says so.
+    assert!(codes(&RecipeExpect::default(), true, &probe(None)).is_empty());
+}
+
+#[test]
+fn a_recipe_result_separates_reproduction_from_the_gate() {
+    let vector = argv(&["-wp", "-wp-rte", "-no-warn-unaligned-pointer", "a.c"]);
+    let measured = [omit(&["-no-warn-unaligned-pointer"], "80/80 either way")];
+    let interpreted = interpret(&vector, "r", &measured).unwrap();
+    let identity = recipe_identity("sched", "pop", &vector, &vector, &[], &measured);
+    assert_eq!(identity["argv_digest"], identity["executed_argv_digest"]);
+    assert_eq!(identity["inert_omissions"][0]["measured"], "80/80 either way");
+
+    let expect = RecipeExpect { min_goals: Some(2), unreachable: None };
+    let good = seen(true, 3, 3);
+    let result = recipe_result(&identity, &interpreted, &[], &expect, Some(&good), &check_expectations(&expect, false, &good), serde_json::json!({}));
+    assert_eq!(result["evidence"], true, "an inert omission keeps evidence");
+    assert_eq!(result["verdict"]["reproduced"], true);
+    assert_eq!(result["unreproduced_options"], serde_json::json!([]));
+
+    // The same run without the measurement is exploratory, though its gate holds.
+    let bare = interpret(&vector, "r", &[]).unwrap();
+    let result = recipe_result(&identity, &bare, &[], &expect, Some(&good), &[], serde_json::json!({}));
+    assert_eq!((result["verdict"]["reproduced"].clone(), result["verdict"]["gate"].clone()), (false.into(), true.into()));
+    assert_eq!(result["evidence"], false);
+    assert_eq!(result["unreproduced_options"], serde_json::json!([["-no-warn-unaligned-pointer"]]));
+
+    // A failing gate on a faithful run, and a run that never executed.
+    let bad = seen(true, 3, 2);
+    let failures = check_expectations(&expect, false, &bad);
+    let result = recipe_result(&identity, &interpreted, &[], &expect, Some(&bad), &failures, serde_json::json!({}));
+    assert_eq!((result["verdict"]["reproduced"].clone(), result["verdict"]["gate"].clone()), (true.into(), false.into()));
+    assert_eq!(result["evidence"], false);
+    let not_run = recipe_result(&identity, &interpreted, &[], &expect, None, &[], serde_json::json!({}));
+    assert_eq!((not_run["executed"].clone(), not_run["evidence"].clone()), (false.into(), false.into()));
+    assert!(not_run["observed"].is_null());
+}
+
+#[test]
+fn a_deviation_makes_the_run_unfaithful_and_changes_the_executed_digest() {
+    let vector = argv(&["-wp-timeout", "5", "a.c"]);
+    let executed = argv(&["-wp-timeout", "10", "a.c"]);
+    let deviation = Deviation {
+        replace: argv(&["-wp-timeout", "5"]),
+        with: argv(&["-wp-timeout", "10"]),
+        reason: "investigating a timeout".to_string(),
+    };
+    let interpreted = interpret(&executed, "r", &[]).unwrap();
+    assert!(!reproduced(&interpreted, std::slice::from_ref(&deviation)));
+    assert!(reproduced(&interpreted, &[]));
+    let identity = recipe_identity("t", "r", &vector, &executed, std::slice::from_ref(&deviation), &[]);
+    assert_ne!(identity["argv_digest"], identity["executed_argv_digest"]);
+    assert_eq!(identity["deviations"][0]["reason"], "investigating a timeout");
+    assert_eq!(argv_digest(&vector), argv_digest(&vector));
+    assert_ne!(argv_digest(&vector), argv_digest(&executed));
+}
