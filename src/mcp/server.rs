@@ -1740,6 +1740,9 @@ pub fn cpp_extra_args(options: &ProjectLoadOptions) -> Option<String> {
         unsigned_rte_skipped: _,
         pointer_rte_requested: _,
 
+        // A kernel option, emitted by project_cli_args.
+        inline_calls: _,
+
         // Last, after the caller's own force-includes, so a project header
         // that declares a builtin first is the declaration the model attaches
         // to rather than the other way round.
@@ -2040,6 +2043,10 @@ pub fn project_cli_args(options: &ProjectLoadOptions) -> Vec<String> {
 
         // A force-include, so it travels in cpp_extra_args with the others.
         builtin_models: _,
+
+        // A kernel option, emitted below. The printed-AST probes never see it
+        // because printed_source_options clears it before they build a line.
+        inline_calls,
     } = options;
 
     let mut args = Vec::new();
@@ -2053,6 +2060,10 @@ pub fn project_cli_args(options: &ProjectLoadOptions) -> Vec<String> {
     if let Some(compilation_database) = compilation_database {
         args.push("-compilation-db".to_string());
         args.push(compilation_database.clone());
+    }
+    if !inline_calls.is_empty() {
+        args.push("-inline-calls".to_string());
+        args.push(inline_calls.join(","));
     }
     args
 }
@@ -2728,6 +2739,19 @@ pub struct ProjectLoadOptions {
     /// does. Serialized only when set, like the two RTE switches above.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub builtin_models: Option<String>,
+
+    /// Functions the kernel inlines at their call sites before any analysis
+    /// (-inline-calls), in the order given.
+    ///
+    /// Part of the load identity: an inlined callee is not a separate proof
+    /// subject, so two loads differing only here prove different programs.
+    /// Reaches the main spawn and the isolated command lines over files on
+    /// disk, but never a printed-AST probe, whose source no longer contains
+    /// the inlined function and would abort on the missing name. Serialized
+    /// only when non-empty, last, so every receipt made without it keeps the
+    /// digest it had.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inline_calls: Vec<String>,
 }
 
 impl ProjectLoadOptions {
@@ -2806,6 +2830,9 @@ impl ProjectLoadOptions {
 
             // Bytes this server ships, named by their digest in the identity.
             builtin_models: _,
+
+            // Function names, not bytes.
+            inline_calls: _,
         } = self;
         !force_includes.is_empty() || compilation_database.is_some()
     }

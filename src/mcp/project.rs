@@ -495,6 +495,10 @@ impl FramaCMcpServer {
                 .or_else(|| profile.and_then(|profile| profile.builtin_models))
                 == Some(true))
             .then(crate::mcp::server::builtin_models_digest),
+
+            // Never a caller setting: only a recipe run names functions to
+            // inline, and it sets the list on the options it builds.
+            inline_calls: Vec::new(),
         };
         validate_project_options(&options)?;
         Ok((requested_files, options))
@@ -1201,6 +1205,7 @@ impl FramaCMcpServer {
             unsigned_rte_skipped: false,
             pointer_rte_requested: false,
             builtin_models: None,
+            inline_calls: Vec::new(),
         };
         validate_project_options(&options)?;
         let args = project_cli_args(&options);
@@ -1838,8 +1843,22 @@ pub fn validate_project_options(options: &ProjectLoadOptions) -> Result<(), McpE
         unsigned_rte_skipped: _,
         pointer_rte_requested: _,
         builtin_models: _,
+        inline_calls,
     } = options;
 
+    // Function names that become one comma-joined argument, so a comma or a
+    // leading dash would change what the argument means.
+    if inline_calls.iter().any(|name| {
+        name.is_empty()
+            || name.starts_with(|c: char| c.is_ascii_digit())
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }) {
+        return Err(McpError::invalid_params(
+            "inline_calls entries must be C function names of [A-Za-z0-9_] \
+             not starting with a digit",
+            None,
+        ));
+    }
     validate_cpp_entries(
         include_paths,
         "include_paths entries must be non-empty directories of [A-Za-z0-9_./+-] \

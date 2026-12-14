@@ -230,9 +230,10 @@ per consumer:
 - isolated CLI routes over files on disk (retry attempts, `run_wp_print`):
   keep it, they re-read the original sources and would otherwise prove a
   different program than the session;
-- `profile_matches_loaded_project`: compares it when the profile side carries
-  one (never, for legacy profiles); E-ACSL and `validate_project_options`:
-  ignore it.
+- `profile_matches_loaded_project`: a legacy profile cannot declare inlining,
+  so a load with a non-empty list never matches one (recipes carry their own
+  evidence); E-ACSL ignores it; `validate_project_options` holds each name to
+  an identifier, because the list becomes one comma-joined argument.
 
 ## 5. M4 expectation check
 

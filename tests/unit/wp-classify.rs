@@ -4024,6 +4024,87 @@ fn builtin_models_are_a_private_force_include() {
     assert_ne!(identity(&plain), identity(&with));
 }
 
+// Inlining is a kernel load option, so the main spawn and the commands over
+// files on disk carry it, comma-joined after the other load options. A probe
+// over the printed AST must not: that source no longer holds the inlined
+// function, and Frama-C aborts on a name it cannot find.
+#[test]
+fn inlined_calls_reach_the_spawn_and_not_a_printed_ast_probe() {
+    use frama_c_mcp::mcp::server::analysis::printed_source_options;
+    use frama_c_mcp::mcp::server::{main_frama_c_args, project_cli_args};
+    let options = ProjectLoadOptions {
+        machdep: Some("gcc_x86_64".to_string()),
+        inline_calls: vec!["unbind".to_string(), "drop".to_string()],
+        ..Default::default()
+    };
+    let spawn = main_frama_c_args(
+        "frama-c",
+        &["a.c".to_string()],
+        &options,
+        std::path::Path::new("/tmp/s.sock"),
+        &[],
+    );
+    assert!(spawn.windows(2).any(|w| w == ["-inline-calls", "unbind,drop"]), "{spawn:?}");
+    assert!(project_cli_args(&options).windows(2).any(|w| w == ["-inline-calls", "unbind,drop"]));
+
+    let probe = printed_source_options(&options);
+    assert!(probe.inline_calls.is_empty());
+    assert!(!project_cli_args(&probe).iter().any(|a| a == "-inline-calls"));
+    assert_eq!(probe.machdep.as_deref(), Some("gcc_x86_64"), "the machine model still survives");
+
+    let plain = main_frama_c_args("frama-c", &["a.c".to_string()], &ProjectLoadOptions::default(), std::path::Path::new("/tmp/s.sock"), &[]);
+    assert!(!plain.iter().any(|a| a == "-inline-calls"), "{plain:?}");
+}
+
+// A load that inlines proves a different program, so it is a different load:
+// the respawn comparison and the receipt identity both see it, and a receipt
+// made without it keeps the digest it had because the key is absent, not null.
+#[test]
+fn inlined_calls_are_part_of_the_load_identity_only_when_set() {
+    let identity = |o: &ProjectLoadOptions| frama_c_mcp::mcp::server::receipt::project_load_identity(o);
+    let plain = ProjectLoadOptions { rte: true, ..Default::default() };
+    assert!(identity(&plain).get("inline_calls").is_none(), "{}", identity(&plain));
+
+    let inlined = ProjectLoadOptions { inline_calls: vec!["f".to_string()], ..plain.clone() };
+    assert_ne!(plain, inlined, "the respawn check compares these values");
+    assert_ne!(identity(&plain), identity(&inlined));
+    assert_eq!(identity(&inlined)["inline_calls"], serde_json::json!(["f"]));
+    let inlined_identity = identity(&inlined);
+    let last = inlined_identity.as_object().unwrap().keys().next_back().map(String::as_str);
+    assert_eq!(last, Some("inline_calls"), "appended last");
+
+    let cleared = ProjectLoadOptions { inline_calls: Vec::new(), ..inlined };
+    assert_eq!(plain, cleared);
+    assert_eq!(identity(&plain), identity(&cleared));
+}
+
+// A legacy profile cannot declare inlining, so it never describes a load that
+// inlines; and the names become one argument, so they are held to identifiers.
+#[test]
+fn inlined_calls_are_refused_where_a_legacy_profile_cannot_vouch_for_them() {
+    let profile = frama_c_mcp::state::VerificationProfile {
+        sources: vec!["src/target.c".into()],
+        ..Default::default()
+    };
+    let files = ["src/target.c".to_string()];
+    let inlined = ProjectLoadOptions { inline_calls: vec!["f".to_string()], ..Default::default() };
+    assert!(!profile_matches_loaded_project(&profile, &files, &inlined));
+    assert!(profile_matches_loaded_project(&profile, &files, &ProjectLoadOptions::default()));
+}
+
+#[test]
+fn an_inlined_name_that_could_change_the_argument_is_refused() {
+    use frama_c_mcp::mcp::server::project::validate_project_options;
+    let with = |names: &[&str]| ProjectLoadOptions {
+        inline_calls: names.iter().map(|n| n.to_string()).collect(),
+        ..Default::default()
+    };
+    assert!(validate_project_options(&with(&["_ac_channel_unbind_message", "f2"])).is_ok());
+    for bad in ["", "-f", "a,b", "2f", "a b", "a;b"] {
+        assert!(validate_project_options(&with(&[bad])).is_err(), "{bad:?}");
+    }
+}
+
 // Stub bodies come from the printed signature, the splice refuses any shape the
 // printer does not produce, and only ensures goals decide a verdict.
 #[test]

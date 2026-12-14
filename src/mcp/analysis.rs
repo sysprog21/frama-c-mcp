@@ -1103,7 +1103,7 @@ fn write_ast_source_file(
 /// running under the old set while the loaded project uses the new one. Every
 /// field dropped is named below with why, so adding one is a decision rather
 /// than an omission.
-fn printed_source_options(options: &ProjectLoadOptions) -> ProjectLoadOptions {
+pub fn printed_source_options(options: &ProjectLoadOptions) -> ProjectLoadOptions {
     let ProjectLoadOptions {
         machdep,
 
@@ -1135,6 +1135,10 @@ fn printed_source_options(options: &ProjectLoadOptions) -> ProjectLoadOptions {
         // Printed into the AST the probe re-reads, like the other
         // force-includes, so nothing to carry.
         builtin_models: _,
+
+        // Dropped: the printed AST no longer contains the inlined function, so
+        // passing the option again makes Frama-C abort on a missing name.
+        inline_calls: _,
     } = options;
 
     ProjectLoadOptions {
@@ -1819,9 +1823,14 @@ pub fn profile_matches_loaded_project(
         unsigned_rte_skipped,
         pointer_rte_requested,
         builtin_models,
+        inline_calls,
     } = options;
 
     compilation_database.is_none()
+
+        // A legacy profile has no way to declare inlining, so a load that
+        // inlines is not described by one. Recipes carry their own evidence.
+        && inline_calls.is_empty()
         && (profile.sources.is_empty() || profile.sources == files)
         && &profile.include_paths == include_paths
         && &profile.defines == defines
